@@ -1,4 +1,4 @@
-> This repository is a Linux-focused fork/port of [Niko1221/Strata](https://github.com/Niko1221/Strata), adapted for running Qwen4-35B-A3B on an AMD Radeon RX 7900 XTX. The upstream Strata source is kept in [`Strata/`](Strata/); this README documents the Linux build and tests.
+> This build and test record is based on the [Qwen4-35B-A3B AMD Strata recipe](https://github.com/Foxfire1st/qwen4-35b-a3b-amd-9700-xtx-recipe) and is a Linux/Garuda port of [Niko1221/Strata](https://github.com/Niko1221/Strata) for the AMD Radeon RX 7900 XTX. The Strata source is kept in [`Strata/`](Strata/); this root README documents the local setup and benchmark results.
 
 # Qwen4-35B-A3B on Strata — Linux / Garuda
 
@@ -10,6 +10,9 @@ This project combines the Strata inference engine with the local patches, config
 |---|---|
 | Operating system | Garuda Linux |
 | GPU | AMD Radeon RX 7900 XTX, 24 GB, RDNA 3 (`gfx1100`) |
+| CPU | AMD Ryzen 7 5800X, 8 cores |
+| System RAM | 64 GiB installed (2 × 32 GiB DDR4-3200; 128 GiB motherboard capacity) |
+| Kernel | Linux 7.3.6-zen1-2-zen (`x86_64`) |
 | GPU runtime | HIP / ROCm 7.17 |
 | Engine | Strata, source based on commit `11b33ea` with local changes |
 | Model | Qwen4-35B-A3B-UD-IQ3_XXS |
@@ -18,7 +21,6 @@ This project combines the Strata inference engine with the local patches, config
 | Short-prompt test | 48 prompt tokens; 1,024 generated tokens |
 | Long-prompt test | RFC 9110 prompt, 20,092 tokens |
 
-CPU and system RAM were not recorded with these benchmark runs.
 
 ## Short-prompt benchmarks
 
@@ -45,6 +47,24 @@ Both runs used the same 20,092-token RFC 9110 prompt and MTP spec 2. The prefill
 | 8,192 | 156.4 | 8,091.7 | 2,483 | 561 / 443 | 79.0% |
 
 For interactive decode, start with `--prefill 4096`. Use `--prefill 8192` when prompt processing speed matters more than decode throughput.
+
+### Downloading and preparing the RFC 9110 prompt
+
+The benchmark prompt was prepared from the RFC Editor text file with the following Bash commands. The first 80 KB are kept, ending at a line boundary; Strata reported this prompt as 20,092 tokens.
+
+```bash
+mkdir -p ~/ai-models/bench-prompts
+cd ~/ai-models/bench-prompts
+
+curl -L --fail --retry 3 \
+  https://www.rfc-editor.org/rfc/rfc9110.txt \
+  -o rfc9110-full.txt
+
+# Keep the first 80 KB, ending at a line boundary
+head -c 80000 rfc9110-full.txt | sed '$d' > rfc9110-18k.txt
+
+wc -c -w rfc9110-18k.txt
+```
 
 ## Scope and notes
 
