@@ -1,0 +1,218 @@
+{
+  "obj": "$BUILD_DIR/CMakeFiles/strata_kernels.dir/src/kernels/cuda/rdna_mmvq.cu.obj",
+  "embedded_elfs": 1,
+  "rc": 0,
+  "kernels_checked": 52,
+  "spilling_count": 0,
+  "spills": [],
+  "kernels": [
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_127rdna_q80_wmma_reduce_kernelEPKfPfiii",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_120rdna_q6k_wmma_kernelEPKhPKNS1_3Q81EPfiiiS3_S7_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi12ELi1ELi5EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi12ELi2ELi5EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi12ELi3ELi3EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi12ELi4ELi3EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi12ELi5ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi12ELi6ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi12ELi7ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi12ELi8ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi13ELi1ELi5EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi13ELi2ELi5EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi13ELi3ELi3EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi13ELi4ELi3EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi13ELi5ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi13ELi6ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi13ELi7ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi13ELi8ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi23ELi1ELi5EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi23ELi2ELi5EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi23ELi3ELi3EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi23ELi4ELi3EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi23ELi5ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi23ELi6ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi23ELi7ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi23ELi8ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi21ELi1ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi21ELi2ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi21ELi3ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi21ELi4ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi21ELi5ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi21ELi6ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi21ELi7ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_114rdna_kq_kernelILi21ELi8ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi9ELi1EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi10ELi1EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi11ELi1EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi12ELi1EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi13ELi1EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi14ELi1EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi15ELi1EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi16ELi1EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi1ELi5EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi2ELi5EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi3ELi3EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi4ELi3EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi5ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi6ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi7ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_115rdna_q6k_kernelILi8ELi2EEEvPKhPKNS1_3Q81EPfiiS4_S8_i",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_123rdna_q80_wmma_t8_kernelILb1EEEvPKNS1_3Q80EPKNS1_3Q81EPfiiii",
+      "priv": 0
+    },
+    {
+      "name": "_ZN6strata7kernels12_GLOBAL__N_123rdna_q80_wmma_t8_kernelILb0EEEvPKNS1_3Q80EPKNS1_3Q81EPfiiii",
+      "priv": 0
+    }
+  ]
+}

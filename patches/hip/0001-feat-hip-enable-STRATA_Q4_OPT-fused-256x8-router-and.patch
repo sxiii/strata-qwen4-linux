@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 16:55:11 +0100
+Subject: [PATCH 01/20] feat(hip): enable STRATA_Q4_OPT fused 256x8 router and plan on gfx1100
+---
+ engine/cmake/strata_geometry.cmake        |  5 +-
+ engine/src/kernels/cuda/verify_kernels.cu | 62 ++++++++++++++++-------
+ 2 files changed, 47 insertions(+), 20 deletions(-)
+
+diff --git a/engine/cmake/strata_geometry.cmake b/engine/cmake/strata_geometry.cmake
+index 85388b7..23d58fa 100644
+--- a/engine/cmake/strata_geometry.cmake
++++ b/engine/cmake/strata_geometry.cmake
+@@ -44,9 +44,8 @@ endif()
+ 
+ # The Qwen4-35B-A3B decode / prefill speed-ups (include/strata/core/q4_opt.hpp, ported from alesha-pro/Strata qwen4-opt): the q4_lite shape only,
+ # every other build compiles the text it had before (STRATA_Q4_OPT undefined).  STRATA_Q4_OPT=0 in the environment switches them off at run time.
+-# The CUDA build only (-DSTRATA_ENABLE_CUDA=ON): a HIP q4_lite build (measured on no AMD card) and a Metal / SYCL / CPU-only q4_lite build compile the text they had (the fused router kernel
+-# native_router_topk_logits exists in kernels/cuda/native_router.cu only: a Metal q4_lite build with the macro on failed to link, found by the final pass on 507f1b34b2).
+-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
++# Enabled for CUDA and HIP q4_lite builds; Metal / SYCL / CPU-only q4_lite builds stay unchanged.
++if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+   add_compile_definitions(STRATA_Q4_OPT=1)
+ endif()
+ 
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index 096f90d..742576c 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -1636,8 +1636,15 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
+     }
+ }
+ 
+-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+-// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA only (the match-any kernels need sm_70+).
++#if defined(STRATA_Q4_OPT)
++// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA (sm_70+) and HIP wave32.
++__device__ __forceinline__ bool q4_any_sync(int pred) {
++#if defined(__HIPCC__)
++    return ::strata::hip_compat::ballot_sync(0xffffffffu, pred) != 0u;
++#else
++    return __any_sync(0xffffffffu, pred) != 0;
++#endif
++}
+ __device__ __forceinline__ int32_t topk_256x8_warp(const float* __restrict__ logits,
+                                                     int32_t* __restrict__ ids,
+                                                     float* __restrict__ weights) {
+@@ -1694,7 +1701,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
+     const int lane = threadIdx.x;
+     const int32_t eid = topk_256x8_warp(logits, ids, weights);
+     const int32_t slot = (lane < 8 && eid >= 0 && eid < 256) ? res[eid] : -1;
+-    if (__any_sync(0xffffffffu, lane < 8 && slot < 0)) {
++    if (q4_any_sync(lane < 8 && slot < 0)) {
+         if (lane == 0) {
+             pl[0] = 0; pl[1] = 0; pl[2] = 0;
+             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+@@ -1723,7 +1730,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
+     }
+ }
+ 
+-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
++#if defined(__HIPCC__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync (or wave32 LDS loop on HIP)
+ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
+     const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
+     const int32_t* __restrict__ res, const uint8_t* cache_base,
+@@ -1740,7 +1747,7 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
+     const int n = n_tok * 8;
+     const int32_t eid = (lane < n) ? s_ids[lane] : (-2 - lane);
+     const int32_t slot = (lane < n && eid >= 0 && eid < 256) ? res[eid] : -1;
+-    if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
++    if (q4_any_sync(lane < n && slot < 0)) {
+         if (lane == 0) {
+             pl[0] = 0; pl[1] = 0; pl[2] = 0;
+             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+@@ -1755,8 +1762,17 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
+     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+     int32_t* start2 = pl + ptr_off + 4 * capx;
+ 
++#if defined(__HIPCC__)
++    unsigned match = 0u;
++    if (lane < n) {
++        for (int j = 0; j < n; ++j) {
++            if (s_ids[j] == eid) match |= (1u << j);
++        }
++    }
++#else
+     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
+     const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
++#endif
+     const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
+     const bool is_first = (lane < n) && (first_j == lane);
+     const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
+@@ -1899,7 +1915,7 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
+     }
+ }
+ 
+-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
++#if defined(__HIPCC__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync (or wave32 LDS loop on HIP)
+ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* __restrict__ ids, int n, int k,
+                                                                 const int32_t* __restrict__ res, int n_expert,
+                                                                 const uint8_t* cache_base,
+@@ -1910,7 +1926,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
+     const int lane = threadIdx.x;
+     const int32_t eid = (lane < n) ? ids[lane] : (-2 - lane);
+     const int32_t slot = (lane < n && eid >= 0 && eid < n_expert) ? res[eid] : -1;
+-    if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
++    if (q4_any_sync(lane < n && slot < 0)) {
+         if (lane == 0) {
+             if (skip != nullptr) *skip = 0;
+             else {
+@@ -1947,9 +1963,21 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
+         return;
+     }
+ 
+-    // T == 2..4 (n <= 32): single-cycle Ampere __match_any_sync grouping, zero shared memory, zero barriers!
++    // T == 2..4 (n <= 32): single-cycle Ampere __match_any_sync grouping on CUDA, wave32 LDS loop on HIP
++#if defined(__HIPCC__)
++    __shared__ int32_t s_ids[32];
++    s_ids[lane] = eid;
++    __syncthreads();
++    unsigned match = 0u;
++    if (lane < n) {
++        for (int j = 0; j < n; ++j) {
++            if (s_ids[j] == eid) match |= (1u << j);
++        }
++    }
++#else
+     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
+     const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
++#endif
+     const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
+     const bool is_first = (lane < n) && (first_j == lane);
+     const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
+@@ -1993,7 +2021,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
+                                                                 uint32_t*, uint32_t,
+                                                                 volatile uint32_t*) {}
+ #endif
+-#endif   // STRATA_Q4_OPT && !__HIPCC__
++#endif   // STRATA_Q4_OPT
+ 
+ template <int NT>
+ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
+@@ -2239,8 +2267,8 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
+                                                                   blob, plan, capx, skip, ring, plan_err);
+         }
+     } else {
+-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+-        if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+, q4_lite)
++#if defined(STRATA_Q4_OPT)
++        if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp (sm_70+ / HIP wave32, q4_lite)
+             resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
+                 ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
+         } else
+@@ -2260,13 +2288,17 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
+     }
+     check("resident_plan");
+ }
+-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
++#if defined(STRATA_Q4_OPT)
+ bool route_and_plan_256x8_supported() {
+     if (!strata::core::q4_opt_enabled()) return false;
++#if defined(__HIPCC__)
++    return true;
++#else
+     int dev = 0, major = 0;
+     if (cudaGetDevice(&dev) != cudaSuccess) return false;
+     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+-    return major >= 7;   // __match_any_sync: Volta and newer (Pascal and HIP keep the two-launch path)
++    return major >= 7;   // __match_any_sync: Volta and newer (Pascal keeps the two-launch path)
++#endif
+ }
+ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                           const int32_t* res_layer, const uint8_t* cache_base,
+@@ -2284,10 +2316,6 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
+     }
+     check("route_and_plan_256x8");
+ }
+-#elif defined(STRATA_Q4_OPT)   // HIP: the fused kernels are CUDA-only
+-bool route_and_plan_256x8_supported() { return false; }
+-void route_and_plan_256x8(const float*, int32_t*, float*, int, const int32_t*, const uint8_t*, const unsigned long long*, long long,
+-                          int32_t*, long long, void*, uint32_t*) {}
+ #endif
+ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,

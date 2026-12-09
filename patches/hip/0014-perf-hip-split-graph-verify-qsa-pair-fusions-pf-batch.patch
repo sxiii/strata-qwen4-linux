@@ -1,0 +1,897 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 18:28:45 +0100
+Subject: [PATCH 14/20] perf(hip): split-graph verify launch (k=2/4/8), QSA pair fusions, and STRATA_PF_EXPERT_BATCH grouped prefill
+---
+ .../include/strata/core/host_graph_launch.hpp |  21 +-
+ engine/include/strata/core/verify.hpp         |   6 +-
+ engine/include/strata/kernels/bf16_gemv.hpp   |   6 +
+ engine/src/core/verify.cpp                    | 490 ++++++++++--------
+ engine/src/kernels/cuda/native_bf16.cu        |  56 +-
+ engine/src/kernels/cuda/shared_expert.cu      |   9 +-
+ engine/src/prefill/prefill.cpp                |  41 ++
+ 7 files changed, 407 insertions(+), 222 deletions(-)
+
+diff --git a/engine/include/strata/core/host_graph_launch.hpp b/engine/include/strata/core/host_graph_launch.hpp
+index 2993997..fba92a1 100644
+--- a/engine/include/strata/core/host_graph_launch.hpp
++++ b/engine/include/strata/core/host_graph_launch.hpp
+@@ -16,17 +16,30 @@ class HostGraphLaunch {
+ public:
+     HostGraphLaunch(cudaGraphExec_t graph, cudaStream_t stream, int device,
+                     bool threaded, std::function<void()> release_waits)
++        : HostGraphLaunch(&graph, 1, stream, device, threaded, std::move(release_waits)) {}
++
++    HostGraphLaunch(const cudaGraphExec_t* graphs, int n_graphs, cudaStream_t stream, int device,
++                    bool threaded, std::function<void()> release_waits)
+         : stream_(stream), release_waits_(std::move(release_waits)) {
++        const int count = (graphs != nullptr && n_graphs > 0) ? (n_graphs <= 8 ? n_graphs : 8) : 0;
++        for (int i = 0; i < count; ++i) graphs_[i] = graphs[i];
++        n_graphs_ = count;
+         if (threaded) {
+             pending_.store(true);
+-            worker_ = std::thread([this, graph, device] {
++            worker_ = std::thread([this, device] {
+                 auto error = cudaSetDevice(device);
+-                if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
++                for (int i = 0; i < n_graphs_ && error == cudaSuccess; ++i) {
++                    error = cudaGraphLaunch(graphs_[i], stream_);
++                }
+                 error_ = error;
+                 pending_.store(false, std::memory_order_release);
+             });
+         } else {
+-            error_ = cudaGraphLaunch(graph, stream_);
++            cudaError_t error = cudaSuccess;
++            for (int i = 0; i < n_graphs_ && error == cudaSuccess; ++i) {
++                error = cudaGraphLaunch(graphs_[i], stream_);
++            }
++            error_ = error;
+         }
+     }
+     HostGraphLaunch(const HostGraphLaunch&) = delete;
+@@ -55,6 +68,8 @@ public:
+ private:
+     cudaStream_t stream_;
+     std::function<void()> release_waits_;
++    cudaGraphExec_t graphs_[8] = {};
++    int n_graphs_ = 0;
+     std::atomic<bool> pending_{false};
+     cudaError_t error_ = cudaSuccess;
+     std::thread worker_;
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index c78a852..2d56a18 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -720,7 +720,8 @@ private:
+     bool staged_ = false;
+     bool copy_used_ = false;
+     bool capture_commit(std::string& err);
+-    bool record_window(int T, cudaStream_t cs, std::string& err);
++    bool record_window(int T, cudaStream_t cs, std::string& err,
++                       int64_t l_begin = -1, int64_t l_end = -1, bool do_pro = true, bool do_epi = true);
+     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
+     // per layer and token group, written to mapped memory (null when the trace is off)
+     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
+@@ -766,7 +767,10 @@ private:
+     // [sel_long_][T]: 1 is the long-context QSA select (STRATA_SELECT_LONG=1: multi-CTA top-k, shuffle-free decode
+     // scores; see run()); without it only [0] is ever captured
+     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
++    static constexpr int kMaxSplit = 8;
+     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
++    cudaGraphExec_t exec_extra_[2][strata::kernels::kVerifyLongT + 1][kMaxSplit - 1] = {};
++    int exec_split_n_[2][strata::kernels::kVerifyLongT + 1] = {};
+     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+     int sel_long_ = 0;
+diff --git a/engine/include/strata/kernels/bf16_gemv.hpp b/engine/include/strata/kernels/bf16_gemv.hpp
+index 19c4207..9d3658e 100644
+--- a/engine/include/strata/kernels/bf16_gemv.hpp
++++ b/engine/include/strata/kernels/bf16_gemv.hpp
+@@ -66,5 +66,11 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
+ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
+                                    int64_t ldy_aux, void* stream);
++/// Iter 8 STRATA_QSA_PAIR_FUSE: bf16_gemv_fp32_mmvf_multi(w1 -> y1[n_out1]) + bf16_gemv_fp32_mmvf_multi(w2 -> y2[n_out2])
++/// sharing x in ONE launch, bitwise equal to two separate calls. Returns false if unsupported.
++bool bf16_gemv_fp32_mmvf_multi_pair(const float* x, int64_t ldx,
++                                    const uint16_t* w1, float* y1, int64_t ldy1, int64_t n_out1,
++                                    const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2,
++                                    int64_t n_in, int n_tok, void* stream);
+ 
+ }  // namespace strata::kernels
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 71bc6cf..929a593 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -824,9 +824,12 @@ Verifier::~Verifier() {
+ #ifdef STRATA_WITH_LOOP
+     if (bypass_loaded_) select_loop_bypass(false);
+ #endif
+-    for (auto& row : exec_)
+-        for (auto& e : row)
+-            if (e) cudaGraphExecDestroy(e);
++    for (int s = 0; s < 2; ++s)
++        for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
++            if (exec_[s][t]) cudaGraphExecDestroy(exec_[s][t]);
++            for (int k = 0; k < kMaxSplit - 1; ++k)
++                if (exec_extra_[s][t][k]) cudaGraphExecDestroy(exec_extra_[s][t][k]);
++        }
+     for (auto& row : exec_nr_)
+         for (auto& e : row)
+             if (e) cudaGraphExecDestroy(e);
+@@ -1683,7 +1686,8 @@ void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
+ // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
+ // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
+ // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
+-bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
++bool Verifier::record_window(int T, cudaStream_t cs, std::string& err,
++                             int64_t l_begin, int64_t l_end, bool do_pro, bool do_epi) {
+     using namespace strata::kernels;
+     const ModelGeometry& g = *g_;
+     const WeightTable& wt = *wt_;
+@@ -1853,70 +1857,71 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ 
+     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
+     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
+-    copy_i32_from_mapped(tok_, m_tok_, T, cs);
+-#ifdef STRATA_WITH_LOOP
+-    if (loop_on && cd_omega_ != nullptr && m_cd_omega_ != nullptr)
+-        copy_from_mapped(cd_omega_, m_cd_omega_, ((int64_t) T + 3) & ~3ll, cs);
+-#endif
+     bool inputs_pending = false;
+-    cudaStream_t in_s = cs;
+-    if (br) {
+-        fork(1);
+-        in_s = df_side_[1];
+-        inputs_pending = true;
+-    }
+-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
+-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
+     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
+     const int32_t* pos_k = pos_ + MT * NH;
+     const int32_t* pos_i = pos_ + MT * (NH + NKV);
+-
+-    // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
+-    // residual, pending write and inject (see set_stage)
+     const int64_t HB = Verifier::handoff_floats(g);
+ #ifdef STRATA_WITH_LOOP
+     const bool cyc = cyclic() && !bypass_loaded_ && !batch_rec_;
+     const strata::kernels::LoopVisit* cvis = cyc ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
+-    if (cyc ? !cvis->embed : lb_ > 0) {
+-        const float* hin = (cyc ? cyc_hand_in_ : hand_in_) + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
++#endif
++    if (do_pro) {
++        copy_i32_from_mapped(tok_, m_tok_, T, cs);
++#ifdef STRATA_WITH_LOOP
++        if (loop_on && cd_omega_ != nullptr && m_cd_omega_ != nullptr)
++            copy_from_mapped(cd_omega_, m_cd_omega_, ((int64_t) T + 3) & ~3ll, cs);
++#endif
++        cudaStream_t in_s = cs;
++        if (br) {
++            fork(1);
++            in_s = df_side_[1];
++            inputs_pending = true;
++        }
++        copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
++        copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
++#ifdef STRATA_WITH_LOOP
++        if (cyc ? !cvis->embed : lb_ > 0) {
++            const float* hin = (cyc ? cyc_hand_in_ : hand_in_) + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
+ #else
+-    if (lb_ > 0) {
+-        const float* hin = hand_in_ + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
++        if (lb_ > 0) {
++            const float* hin = hand_in_ + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
+ #endif
+-        // the overlapped split: this graph was launched before the previous stage finished - wait for its hand-off
++            // the overlapped split: this graph was launched before the previous stage finished - wait for its hand-off
+ #ifdef STRATA_WITH_LOOP
+-        if (hflag_in_d_ != nullptr && !batch_rec_ && !cyc) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
++            if (hflag_in_d_ != nullptr && !batch_rec_ && !cyc) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
+ #else
+-        if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
++            if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
+ #endif
+-        copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
+-        copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
+-        copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
++            copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
++            copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
++            copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+ #ifdef STRATA_WITH_LOOP
+-        // a cyclic visit on a later pass: the previous pass's core output - the residual itself on the wrap into the
+-        // core's first stage, else relayed after the hand-off (the workspace entry overwrites R, so never an alias)
+-        if (cyc && cvis->mprev_in == 1)
+-            cudaMemcpyAsync(R_mprev_, R_, (size_t) T * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+-        else if (cyc && cvis->mprev_in == 2)
+-            copy_from_mapped(R_mprev_, hin + (size_t) T * HB, (int64_t) T * HC * N, cs);
+-#endif
+-    } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
+-        ne->gather_dev(tok_, T, emb_, cs);
+-        broadcast_streams(emb_, R_, N, (int) HC, T, cs);
+-    } else {
+-        const WeightRef* w = wt.find("token_embd.weight");
+-        if (w == nullptr || w->codebook_iq4nl || (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8)) {
+-            err = "verify: token_embd.weight is missing or not an S2/S4/S8 tensor";
+-            return false;
++            // a cyclic visit on a later pass: the previous pass's core output - the residual itself on the wrap into the
++            // core's first stage, else relayed after the hand-off (the workspace entry overwrites R, so never an alias)
++            if (cyc && cvis->mprev_in == 1)
++                cudaMemcpyAsync(R_mprev_, R_, (size_t) T * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
++            else if (cyc && cvis->mprev_in == 2)
++                copy_from_mapped(R_mprev_, hin + (size_t) T * HB, (int64_t) T * HC * N, cs);
++#endif
++        } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
++            ne->gather_dev(tok_, T, emb_, cs);
++            broadcast_streams(emb_, R_, N, (int) HC, T, cs);
++        } else {
++            const WeightRef* w = wt.find("token_embd.weight");
++            if (w == nullptr || w->codebook_iq4nl || (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8)) {
++                err = "verify: token_embd.weight is missing or not an S2/S4/S8 tensor";
++                return false;
++            }
++            const auto* codes = (const uint8_t*) w->data;
++            const auto* scales = (const float*) (codes + w->codes_bytes);
++            const auto* offsets = w->has_offset ? (const float*) (codes + w->codes_bytes + w->scales_bytes) : nullptr;
++            const uint64_t row_codes = (uint64_t) (w->ne0 / (8 / w->code_bits));
++            const uint64_t row_groups = (uint64_t) (w->ne0 / w->group_elems);
++            embedding_gather_dev(codes, scales, offsets, tok_, T, w->ne0, w->code_bits, w->code_bias, w->group_elems,
++                                 row_codes, row_groups, emb_, cs);
++            broadcast_streams(emb_, R_, N, (int) HC, T, cs);
+         }
+-        const auto* codes = (const uint8_t*) w->data;
+-        const auto* scales = (const float*) (codes + w->codes_bytes);
+-        const auto* offsets = w->has_offset ? (const float*) (codes + w->codes_bytes + w->scales_bytes) : nullptr;
+-        const uint64_t row_codes = (uint64_t) (w->ne0 / (8 / w->code_bits));
+-        const uint64_t row_groups = (uint64_t) (w->ne0 / w->group_elems);
+-        embedding_gather_dev(codes, scales, offsets, tok_, T, w->ne0, w->code_bits, w->code_bias, w->group_elems,
+-                             row_codes, row_groups, emb_, cs);
+-        broadcast_streams(emb_, R_, N, (int) HC, T, cs);
+     }
+ 
+ #ifdef STRATA_WITH_LOOP
+@@ -2739,10 +2744,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     if (!branch(pfork_, cs, side2_, "fork") || !q_chain(side2_)) return false;
+                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the queries' branch could not join"; return false; }
+                 }
+-                if (!sidem) idx_key(cs);
++                static const bool qsa_pair_fuse = [] {
++                    const char* v = std::getenv("STRATA_QSA_PAIR_FUSE");
++                    return v != nullptr && v[0] == '1';
++                }();
++                bool idx_q_fused = false;
++                if (!sidem) {
++                    if (qsa_pair_fuse && !qbr && qb &&
++                        bf16_gemv_fp32_mmvf_multi_pair(mixed_ + tb * N, N,
++                                                       (const uint16_t*) wik->data, idx_raw + tb * ID, ID, ID,
++                                                       (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID, IQ * ID,
++                                                       N, n, cs)) {
++                        idx_q_fused = true;
++                    } else {
++                        idx_key(cs);
++                    }
++                }
+                 stamp(l, 7, grp);
+-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
++                if (qsa_pair_fuse && wk->native_type == wv->native_type &&
++                    strata::kernels::native_mmvq_pair2(wk->native_type, wk->native_data, wv->native_data, xq_,
++                                                       kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD,
++                                                       (int) N, (int) (NKV * HD), (int) (NKV * HD), n, cs)) {
++                    // wk + wv fused in one launch, bitwise identical
++                } else {
++                    mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
++                    mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
++                }
+ #ifdef STRATA_WITH_LOOP
+                 if (has_qsa_l) {
+                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
+@@ -2828,7 +2855,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     join(1);   // the indexer query, for the block scores
+                 } else {
+                     if (!side_proj && !q_chain(cs)) return false;
+-                    if (!sidem) idx_query(cs);
++                    if (!sidem) {
++                        if (idx_q_fused) norm_rope_s(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, cs);
++                        else idx_query(cs);
++                    }
+                 }
+                 stamp(l, 10, grp);
+                 if (stream_opt_ok) {
+@@ -3574,23 +3604,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         return true;
+     };
+ 
+-    for (int grp = 0; grp < G; ++grp)
+ #ifdef STRATA_WITH_LOOP
+-        if (!pre(0, grp)) return false;
+-    for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx)
+-#else
+-        if (!pre(lb_, grp)) return false;
+-    for (int64_t l = lb_; l < le_; ++l)
+-#endif
+-        for (int grp = 0; grp < G; ++grp) {
+-#ifdef STRATA_WITH_LOOP
+-            if (!post(sidx, grp)) return false;
+-            if (sidx + 1 < loop_plan.size() && !pre(sidx + 1, grp)) return false;
++    const size_t sb = (l_begin >= 0) ? (size_t) (l_begin - lb_) : 0u;
++    const size_t se = (l_end >= 0) ? (size_t) (l_end - lb_) : loop_plan.size();
++    if (sb < se) {
++        for (int grp = 0; grp < G; ++grp)
++            if (!pre(sb, grp)) return false;
++        for (size_t sidx = sb; sidx < se; ++sidx)
++            for (int grp = 0; grp < G; ++grp) {
++                if (!post(sidx, grp)) return false;
++                if (sidx + 1 < se && !pre(sidx + 1, grp)) return false;
++            }
++    }
+ #else
+-            if (!post(l, grp)) return false;
+-            if (l + 1 < le_ && !pre(l + 1, grp)) return false;
++    const int64_t sb = (l_begin >= 0) ? l_begin : lb_;
++    const int64_t se = (l_end >= 0) ? l_end : le_;
++    if (sb < se) {
++        for (int grp = 0; grp < G; ++grp)
++            if (!pre(sb, grp)) return false;
++        for (int64_t l = sb; l < se; ++l)
++            for (int grp = 0; grp < G; ++grp) {
++                if (!post(l, grp)) return false;
++                if (l + 1 < se && !pre(l + 1, grp)) return false;
++            }
++    }
+ #endif
+-        }
++    if (!do_epi) return true;
+ #ifdef STRATA_WITH_LOOP
+     if (cyc && !cvis->head) {   // a cyclic visit before the last: the materialized residual (and m_prev) on
+         float* hout = cyc_out_[(size_t) cyc_visit_];
+@@ -3870,159 +3909,140 @@ bool Verifier::capture(int T, std::string& err) {
+     // (copy_i32_from_mapped: "invalid argument" on sm_70 / sm_75) reads it and ends the engine as if that launch had failed
+     (void) strata::core::take_pending_cuda_error("the verify window's capture");
+ #endif
+-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+-        err = "verify: begin capture failed";
+-        return false;
+-    }
++    const int64_t L_span = le_ - lb_;
++    static const int req_splits = [] {
++        const char* v = std::getenv("STRATA_VERIFY_SPLIT_GRAPHS");
++        const int n = v ? std::atoi(v) : 1;
++        return (n == 2 || n == 4 || n == 8) ? n : 1;
++    }();
++    const bool split_ok = !ar_off_ && ar_on() && !batch_rec_ && (groups_[T] <= 1) &&
++#ifdef STRATA_WITH_LOOP
++                          !cyclic() && !loop_enabled() &&
++#endif
++                          req_splits > 1 && L_span >= (int64_t) req_splits * 2;
++    const int n_splits = split_ok ? req_splits : 1;
++    if (!ar_off_) {
++        exec_split_n_[sel_long_][T] = 0;
++        for (int k = 0; k < kMaxSplit - 1; ++k) exec_extra_[sel_long_][T][k] = nullptr;
++    }
++    size_t total_nodes = 0, total_kernels = 0;
++    for (int si = 0; si < n_splits; ++si) {
++        const int64_t s_lb = (n_splits == 1) ? -1 : (lb_ + (int64_t) si * L_span / n_splits);
++        const int64_t s_le = (n_splits == 1) ? -1 : (lb_ + (int64_t) (si + 1) * L_span / n_splits);
++        const bool s_pro = (si == 0);
++        const bool s_epi = (si == n_splits - 1);
++        cudaGraphExec_t& dst_exec = (si == 0) ? exec_t : exec_extra_[sel_long_][T][si - 1];
++        if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
++            err = "verify: begin capture failed";
++            goto split_cleanup;
++        }
+ #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+-    prio_forks_.clear();
+-    prio_tails_.clear();
++        prio_forks_.clear();
++        prio_tails_.clear();
+ #endif
+-    std::string rerr;
+-    const bool ok = record_window(T, cs_, rerr);
+-    cudaGraph_t graph = nullptr;
+-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+-    if (!ok) {
+-        if (graph) cudaGraphDestroy(graph);
+-        err = rerr;
+-        return false;
+-    }
+-    if (ce != cudaSuccess) {
+-        err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
+-        return false;
+-    }
+-#if defined(STRATA_USE_HIP)   // 143-amdk: the same listing on HIP (kernel names by hipKernelNameRefByPtr); STRATA_VERIFY_NODES=2 also lists the first nodes in graph order
+-    if (std::getenv("STRATA_VERIFY_NODES") != nullptr) {
+-        size_t nn = 0;
+-        hipGraphGetNodes(graph, nullptr, &nn);
+-        std::vector<hipGraphNode_t> nodes(nn);
+-        hipGraphGetNodes(graph, nodes.data(), &nn);
+-        std::map<std::string, int> kinds;
+-        std::string seq;
+-        size_t shown = 0;
+-        for (hipGraphNode_t nd : nodes) {
+-            hipGraphNodeType ty;
+-            hipGraphNodeGetType(nd, &ty);
+-            std::string name = "type" + std::to_string((int) ty);
+-            if (ty == hipGraphNodeTypeKernel) {
+-                hipKernelNodeParams kp{};
+-                if (hipGraphKernelNodeGetParams(nd, &kp) == hipSuccess && kp.func != nullptr) {
++        std::string rerr;
++        const bool ok = record_window(T, cs_, rerr, s_lb, s_le, s_pro, s_epi);
++        cudaGraph_t graph = nullptr;
++        const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
++        if (!ok) {
++            if (graph) cudaGraphDestroy(graph);
++            err = rerr;
++            goto split_cleanup;
++        }
++        if (ce != cudaSuccess) {
++            err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
++            goto split_cleanup;
++        }
++#if defined(STRATA_USE_HIP)
++        if (std::getenv("STRATA_VERIFY_NODES") != nullptr) {
++            size_t nn = 0;
++            hipGraphGetNodes(graph, nullptr, &nn);
++            std::vector<hipGraphNode_t> nodes(nn);
++            hipGraphGetNodes(graph, nodes.data(), &nn);
++            std::map<std::string, int> kinds;
++            for (hipGraphNode_t nd : nodes) {
++                hipGraphNodeType ty;
++                hipGraphNodeGetType(nd, &ty);
++                std::string name = "type" + std::to_string((int) ty);
++                if (ty == hipGraphNodeTypeKernel) {
++                    hipKernelNodeParams kp{};
++                    if (hipGraphKernelNodeGetParams(nd, &kp) == hipSuccess && kp.func != nullptr) {
+ #if defined(_WIN32)
+-                    using Fn_hipKernelNameRefByPtr = const char* (*)(const void*, hipStream_t);
+-                    static auto p_hipKernelNameRefByPtr = reinterpret_cast<Fn_hipKernelNameRefByPtr>(
+-                        GetProcAddress(GetModuleHandleA("amdhip64_7.dll"), "hipKernelNameRefByPtr"));
+-                    const char* fn = p_hipKernelNameRefByPtr ? p_hipKernelNameRefByPtr(kp.func, nullptr) : nullptr;
++                        using Fn_hipKernelNameRefByPtr = const char* (*)(const void*, hipStream_t);
++                        static auto p_hipKernelNameRefByPtr = reinterpret_cast<Fn_hipKernelNameRefByPtr>(
++                            GetProcAddress(GetModuleHandleA("amdhip64_7.dll"), "hipKernelNameRefByPtr"));
++                        const char* fn = p_hipKernelNameRefByPtr ? p_hipKernelNameRefByPtr(kp.func, nullptr) : nullptr;
+ #else
+-                    const char* fn = hipKernelNameRefByPtr(kp.func, nullptr);
++                        const char* fn = hipKernelNameRefByPtr(kp.func, nullptr);
+ #endif
+-                    if (fn != nullptr) name = fn;
+-                }
+-            } else if (ty == hipGraphNodeTypeMemcpy) name = "memcpy";
+-            else if (ty == hipGraphNodeTypeMemset) name = "memset";
+-            ++kinds[name];
+-            if (std::atoi(std::getenv("STRATA_VERIFY_NODES")) >= 2 && shown++ < 400) seq += "\n  " + name.substr(0, 110);
++                        if (fn != nullptr) name = fn;
++                    }
++                } else if (ty == hipGraphNodeTypeMemcpy) name = "memcpy";
++                else if (ty == hipGraphNodeTypeMemset) name = "memset";
++                ++kinds[name];
++            }
++            std::vector<std::pair<int, std::string>> v;
++            for (auto& [k2, c] : kinds) v.push_back({c, k2});
++            std::sort(v.rbegin(), v.rend());
++            std::fprintf(stderr, "strata verify: the %d-token window graph (sub %d/%d) has %zu nodes:", T, si, n_splits, nn);
++            for (size_t i = 0; i < v.size() && i < 25; ++i) std::fprintf(stderr, "\n %4d x %.110s", v[i].first, v[i].second.c_str());
++            std::fprintf(stderr, "\n");
+         }
+-        std::vector<std::pair<int, std::string>> v;
+-        for (auto& [k2, c] : kinds) v.push_back({c, k2});
+-        std::sort(v.rbegin(), v.rend());
+-        std::fprintf(stderr, "strata verify: the %d-token window graph has %zu nodes:", T, nn);
+-        for (size_t i = 0; i < v.size() && i < 80; ++i) std::fprintf(stderr, "\n %4d x %.110s", v[i].first, v[i].second.c_str());
+-        std::fprintf(stderr, "\n%s\n", seq.c_str());
+-    }
+-#endif
+-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)   // a CUDA debug listing (node types, kernel names)
+-    if (std::getenv("STRATA_VERIFY_NODES") != nullptr) {   // what the window graph holds
+-        size_t nn = 0;
+-        cudaGraphGetNodes(graph, nullptr, &nn);
+-        std::vector<cudaGraphNode_t> nodes(nn);
+-        cudaGraphGetNodes(graph, nodes.data(), &nn);
+-        std::map<std::string, int> kinds;
+-        for (cudaGraphNode_t nd : nodes) {
+-            cudaGraphNodeType ty;
+-            cudaGraphNodeGetType(nd, &ty);
+-            std::string name = "type" + std::to_string((int) ty);
+-            if (ty == cudaGraphNodeTypeKernel) {
+-                cudaKernelNodeParams kp{};
+-                if (cudaGraphKernelNodeGetParams(nd, &kp) == cudaSuccess) {
+-#if CUDART_VERSION >= 12030   // cudaFuncGetName arrived in CUDA 12.3
+-                    const char* fn = nullptr;
+-                    if (cudaFuncGetName(&fn, kp.func) == cudaSuccess && fn) name = fn;
+-#endif
+-                }
+-            } else if (ty == cudaGraphNodeTypeMemcpy) name = "memcpy";
+-            else if (ty == cudaGraphNodeTypeMemset) name = "memset";
+-            ++kinds[name];
+-        }
+-        std::vector<std::pair<int, std::string>> v;
+-        for (auto& [k2, c] : kinds) v.push_back({c, k2});
+-        std::sort(v.rbegin(), v.rend());
+-        std::fprintf(stderr, "strata verify: the %d-token window graph has %zu nodes:", T, nn);
+-        for (size_t i = 0; i < v.size() && i < 40; ++i) std::fprintf(stderr, " %d x %.60s;", v[i].first, v[i].second.c_str());
+-        std::fprintf(stderr, "\n");
+-#if CUDART_VERSION >= 12030   // the programmatic (PDL) edges: CUDA allows them only from a kernel node to a kernel node
+-        size_t ne = 0;
+-#if CUDART_VERSION >= 13000
+-        cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &ne);
+-#else
+-        cudaGraphGetEdges_v2(graph, nullptr, nullptr, nullptr, &ne);
+ #endif
+-        std::vector<cudaGraphNode_t> from(ne), to(ne);
+-        std::vector<cudaGraphEdgeData> ed(ne);
+-#if CUDART_VERSION >= 13000
+-        const cudaError_t ge = cudaGraphGetEdges(graph, from.data(), to.data(), ed.data(), &ne);
+-#else
+-        const cudaError_t ge = cudaGraphGetEdges_v2(graph, from.data(), to.data(), ed.data(), &ne);
+-#endif
+-        size_t prog = 0, bad = 0;
+-        for (size_t i = 0; ge == cudaSuccess && i < ne; ++i) {
+-            if (ed[i].type != cudaGraphDependencyTypeProgrammatic) continue;
+-            ++prog;
+-            cudaGraphNodeType ta, tb2;
+-            if (cudaGraphNodeGetType(from[i], &ta) != cudaSuccess || cudaGraphNodeGetType(to[i], &tb2) != cudaSuccess ||
+-                ta != cudaGraphNodeTypeKernel || tb2 != cudaGraphNodeTypeKernel)
+-                ++bad;
++        unsigned long long iflags = 0;
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
++        if (graph_prio_on()) {
++            apply_node_priorities(graph, T);
++            iflags = cudaGraphInstantiateFlagUseNodePriority;
+         }
+-        if (ge != cudaSuccess) cudaGetLastError();
+-        std::fprintf(stderr, "strata verify: %zu edges, %zu programmatic (PDL), %zu of them not kernel to kernel%s\n", ne,
+-                     prog, bad, ge != cudaSuccess ? " (the edge query failed)" : "");
+ #endif
+-    }
++#if defined(STRATA_USE_HIP)
++        if (env_on("STRATA_LAUNCH_PROBE")) {
++            size_t nn = 0, nk = 0;
++            hipGraphGetNodes(graph, nullptr, &nn);
++            std::vector<hipGraphNode_t> nodes(nn);
++            hipGraphGetNodes(graph, nodes.data(), &nn);
++            for (hipGraphNode_t nd : nodes) {
++                hipGraphNodeType ty;
++                if (hipGraphNodeGetType(nd, &ty) == hipSuccess && ty == hipGraphNodeTypeKernel) ++nk;
++            }
++            total_nodes += nn;
++            total_kernels += nk;
++        }
+ #endif
+-    unsigned long long iflags = 0;
+-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+-    if (graph_prio_on()) {   // STRATA_GRAPH_PRIO: the nodes run at their own (captured or repaired) priorities
+-        apply_node_priorities(graph, T);
+-        iflags = cudaGraphInstantiateFlagUseNodePriority;
++        const bool made = instantiate_evicting(dst_exec, graph, {}, "verify: instantiate: ", err, T, iflags);
++        cudaGraphDestroy(graph);
++        if (!made) goto split_cleanup;
++        const cudaError_t ue = cudaGraphUpload(dst_exec, cs_);
++        if (ue != cudaSuccess) (void) cudaGetLastError();
+     }
+-#endif
++    if (!ar_off_) exec_split_n_[sel_long_][T] = n_splits;
+ #if defined(STRATA_USE_HIP)
+-    if (env_on("STRATA_LAUNCH_PROBE")) {   // STRIX-TDR: how many nodes (about one AQL packet each) the window graph holds
+-        size_t nn = 0, nk = 0;
+-        hipGraphGetNodes(graph, nullptr, &nn);
+-        std::vector<hipGraphNode_t> nodes(nn);
+-        hipGraphGetNodes(graph, nodes.data(), &nn);
+-        for (hipGraphNode_t nd : nodes) {
+-            hipGraphNodeType ty;
+-            if (hipGraphNodeGetType(nd, &ty) == hipSuccess && ty == hipGraphNodeTypeKernel) ++nk;
+-        }
+-        std::fprintf(stderr, "strata tdr-probe: the %d-token window graph has %zu nodes, %zu of them kernels\n", T, nn, nk);
++    if (env_on("STRATA_LAUNCH_PROBE")) {
++        std::fprintf(stderr, "strata tdr-probe: the %d-token window graph has %zu nodes, %zu of them kernels (splits=%d)\n",
++                     T, total_nodes, total_kernels, n_splits);
+     }
+ #endif
+-    const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
+-    cudaGraphDestroy(graph);
+-    if (!made) return false;
+-    const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
+-    const cudaError_t us = cudaStreamSynchronize(cs_);
+-    std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,
+-                 cudaGetErrorString(ue), cudaGetErrorString(us),
+-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count());
+-    // The upload only warms the graph; the first launch does it otherwise. A failed one (out of memory on a full card)
+-    // must not stay pending: the next kernel wrapper's cudaGetLastError would read it and end the engine (#3702).
+-    if (ue != cudaSuccess || us != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        std::fprintf(stderr, "strata verify: the %d-token window's upload was skipped (the first launch does it)\n", T);
++    {
++        const cudaError_t us = cudaStreamSynchronize(cs_);
++        std::fprintf(stderr, "strata verify: captured the %d-token window (splits=%d, sync %s) in %.1f ms\n", T,
++                     n_splits, cudaGetErrorString(us),
++                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count());
++        if (us != cudaSuccess) (void) cudaGetLastError();
+     }
+     return true;
++split_cleanup:
++    if (exec_t != nullptr) { (void) cudaGraphExecDestroy(exec_t); exec_t = nullptr; }
++    if (!ar_off_) {
++        for (int k = 0; k < kMaxSplit - 1; ++k) {
++            if (exec_extra_[sel_long_][T][k] != nullptr) {
++                (void) cudaGraphExecDestroy(exec_extra_[sel_long_][T][k]);
++                exec_extra_[sel_long_][T][k] = nullptr;
++            }
++        }
++        exec_split_n_[sel_long_][T] = 0;
++    }
++    return false;
+ }
+ 
+ bool Verifier::capture_commit(std::string& err) {
+@@ -4397,7 +4417,12 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
+     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
+         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
+     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+-    const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
++    cudaError_t le = cudaGraphLaunch(exec_t, cs_);
++    if (!ar_off_ && le == cudaSuccess) {
++        const int ns = exec_split_n_[sel_long_][T];
++        for (int si = 1; si < ns && le == cudaSuccess; ++si)
++            le = cudaGraphLaunch(exec_extra_[sel_long_][T][si - 1], cs_);
++    }
+     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
+     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+     (void) cudaStreamQuery(cs_);
+@@ -4634,7 +4659,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+                 return false;
+             }
+         }
+-        launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
++        cudaGraphExec_t launch_gs[kMaxSplit] = {};
++        int launch_n = 1;
++        launch_gs[0] = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
++        if (!ar_off_ && exec_split_n_[sel_long_][T] > 1) {
++            launch_n = exec_split_n_[sel_long_][T];
++            for (int si = 1; si < launch_n; ++si) launch_gs[si] = exec_extra_[sel_long_][T][si - 1];
++        }
++        launch_o.emplace(launch_gs, launch_n, cs_, device_, threaded_launch,
+                          [this] { (void) release_gpu_waits(5000); });
+         const cudaError_t le = launch_o->status();
+         if (probe_this) {
+@@ -4653,7 +4685,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+                 return false;
+             }
+         }
+-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
++        cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
++        if (!ar_off_ && le == cudaSuccess) {
++            const int ns = exec_split_n_[sel_long_][T];
++            for (int si = 1; si < ns && le == cudaSuccess; ++si)
++                le = cudaGraphLaunch(exec_extra_[sel_long_][T][si - 1], cs_);
++        }
+ #endif
+         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
+         graph_launched = true;
+@@ -5076,9 +5113,13 @@ void Verifier::megakernel_off() {
+     const bool was_bypass = bypass_loaded_;
+     if (was_bypass) select_loop_bypass(false);
+ #endif
+-    for (auto& row : exec_)
+-        for (auto& e : row)
+-            if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
++    for (int s = 0; s < 2; ++s)
++        for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
++            if (exec_[s][t] != nullptr) { (void) cudaGraphExecDestroy(exec_[s][t]); exec_[s][t] = nullptr; }
++            for (int k = 0; k < kMaxSplit - 1; ++k)
++                if (exec_extra_[s][t][k] != nullptr) { (void) cudaGraphExecDestroy(exec_extra_[s][t][k]); exec_extra_[s][t][k] = nullptr; }
++            exec_split_n_[s][t] = 0;
++        }
+     for (auto& row : exec_nr_)
+         for (auto& e : row)
+             if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+@@ -5901,6 +5942,12 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
+                     *e = nullptr;
+                     ++dropped;
+                 }
++            for (int k = 0; k < kMaxSplit - 1; ++k)
++                if (exec_extra_[s][t][k] != nullptr) {
++                    (void) cudaGraphExecDestroy(exec_extra_[s][t][k]);
++                    exec_extra_[s][t][k] = nullptr;
++                }
++            exec_split_n_[s][t] = 0;
+             launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
+         }
+ #ifdef STRATA_WITH_LOOP
+@@ -5926,6 +5973,14 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
+     cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim];
+     cudaGraphExecDestroy(e);
+     e = nullptr;
++    if (!ar_off_) {
++        for (int k = 0; k < kMaxSplit - 1; ++k)
++            if (exec_extra_[sel_long_][victim][k] != nullptr) {
++                (void) cudaGraphExecDestroy(exec_extra_[sel_long_][victim][k]);
++                exec_extra_[sel_long_][victim][k] = nullptr;
++            }
++        exec_split_n_[sel_long_][victim] = 0;
++    }
+     (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+     evicted = true;
+     return true;
+@@ -6819,7 +6874,12 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
+             return false;
+         }
+     }
+-    const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
++    cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
++    if (le == cudaSuccess) {
++        const int ns = exec_split_n_[sl][T];
++        for (int si = 1; si < ns && le == cudaSuccess; ++si)
++            le = cudaGraphLaunch(exec_extra_[sl][T][si - 1], cs_);
++    }
+     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
+     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
+diff --git a/engine/src/kernels/cuda/native_bf16.cu b/engine/src/kernels/cuda/native_bf16.cu
+index c635acf..21575e2 100644
+--- a/engine/src/kernels/cuda/native_bf16.cu
++++ b/engine/src/kernels/cuda/native_bf16.cu
+@@ -258,15 +258,17 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
+ // ordered FMAs and the same warp and block reductions: bit-identical to bf16_f32_mmvf_multi_kernel.
+ // S26 STRATA_LFUSE=1 (AUX): one more block computes row 0 of w_aux into y_aux[k * ldy_aux] - the same per-output
+ // code, so each aux output is bitwise what its own bf16_f32_mmvf_multi_kernel launch gave (the shared expert's gate)
+-template <int BLOCK_SIZE, int NT, int RPB, bool TS = false, bool AUX = false>
++template <int BLOCK_SIZE, int NT, int RPB, bool TS = false, bool AUX = false, bool PAIR = false>
+ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                                           float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok,
+                                           const uint16_t* __restrict__ w_aux = nullptr, float* __restrict__ y_aux = nullptr,
+-                                          int64_t ldy_aux = 0) {
++                                          int64_t ldy_aux = 0, int n_out2 = 0, int nb1 = 0) {
+     const int t = threadIdx.x;
+     int o0 = blockIdx.x * RPB;
+     if constexpr (AUX) {
+         if (blockIdx.x == gridDim.x - 1) { w = w_aux; y = y_aux; ldy = ldy_aux; n_out = 1; o0 = 0; }
++    } else if constexpr (PAIR) {
++        if ((int) blockIdx.x >= nb1) { w = w_aux; y = y_aux; ldy = ldy_aux; n_out = n_out2; o0 = ((int) blockIdx.x - nb1) * RPB; }
+     }
+     __shared__ float partials[RPB][NT][32];
+     if constexpr (BLOCK_SIZE > 32) {
+@@ -537,6 +539,56 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x,
+ }
+ #endif   // STRATA_Q4_OPT
+ 
++template <int B>
++void launch_rows_pair(const float* x, int64_t ldx,
++                      const uint16_t* w1, float* y1, int64_t ldy1, int n_out1,
++                      const uint16_t* w2, float* y2, int64_t ldy2, int n_out2,
++                      int n_in, int n_tok, cudaStream_t st) {
++    constexpr int RPB = 4;
++    const int nb1 = (n_out1 + RPB - 1) / RPB;
++    const int nb2 = (n_out2 + RPB - 1) / RPB;
++    const unsigned nb = (unsigned) (nb1 + nb2);
++    static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
++    if (ts) {
++        if (n_tok <= 4)
++            bf16_f32_mmvf_rows_kernel<B, 4, RPB, true, false, true><<<nb, B, 0, st>>>(x, ldx, w1, y1, ldy1, n_in, n_out1, n_tok, w2, y2, ldy2, n_out2, nb1);
++        else
++            bf16_f32_mmvf_rows_kernel<B, 8, RPB, true, false, true><<<nb, B, 0, st>>>(x, ldx, w1, y1, ldy1, n_in, n_out1, n_tok, w2, y2, ldy2, n_out2, nb1);
++    } else {
++        if (n_tok <= 4)
++            bf16_f32_mmvf_rows_kernel<B, 4, RPB, false, false, true><<<nb, B, 0, st>>>(x, ldx, w1, y1, ldy1, n_in, n_out1, n_tok, w2, y2, ldy2, n_out2, nb1);
++        else
++            bf16_f32_mmvf_rows_kernel<B, 8, RPB, false, false, true><<<nb, B, 0, st>>>(x, ldx, w1, y1, ldy1, n_in, n_out1, n_tok, w2, y2, ldy2, n_out2, nb1);
++    }
++}
++
++bool bf16_gemv_fp32_mmvf_multi_pair(const float* x, int64_t ldx,
++                                    const uint16_t* w1, float* y1, int64_t ldy1, int64_t n_out1,
++                                    const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2,
++                                    int64_t n_in, int n_tok, void* stream) {
++    static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
++    if (!rows || n_out1 < 64 || n_out2 < 64 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 ||
++        x == nullptr || w1 == nullptr || y1 == nullptr || w2 == nullptr || y2 == nullptr ||
++        (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
++        return false;
++    const cudaStream_t st = (cudaStream_t) stream;
++    const int ni = (int) n_in, no1 = (int) n_out1, no2 = (int) n_out2;
++    switch (mmvf_block_size(n_in)) {
++        case 32:  launch_rows_pair<32>(x, ldx, w1, y1, ldy1, no1, w2, y2, ldy2, no2, ni, n_tok, st); break;
++        case 64:  launch_rows_pair<64>(x, ldx, w1, y1, ldy1, no1, w2, y2, ldy2, no2, ni, n_tok, st); break;
++        case 96:  launch_rows_pair<96>(x, ldx, w1, y1, ldy1, no1, w2, y2, ldy2, no2, ni, n_tok, st); break;
++        case 128: launch_rows_pair<128>(x, ldx, w1, y1, ldy1, no1, w2, y2, ldy2, no2, ni, n_tok, st); break;
++        case 160: launch_rows_pair<160>(x, ldx, w1, y1, ldy1, no1, w2, y2, ldy2, no2, ni, n_tok, st); break;
++        case 192: launch_rows_pair<192>(x, ldx, w1, y1, ldy1, no1, w2, y2, ldy2, no2, ni, n_tok, st); break;
++        case 224: launch_rows_pair<224>(x, ldx, w1, y1, ldy1, no1, w2, y2, ldy2, no2, ni, n_tok, st); break;
++        default:  launch_rows_pair<256>(x, ldx, w1, y1, ldy1, no1, w2, y2, ldy2, no2, ni, n_tok, st); break;
++    }
++    const cudaError_t result = cudaGetLastError();
++    if (result != cudaSuccess)
++        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi_pair launch: ") + cudaGetErrorString(result));
++    return true;
++}
++
+ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
+                                    int64_t ldy_aux, void* stream) {
+diff --git a/engine/src/kernels/cuda/shared_expert.cu b/engine/src/kernels/cuda/shared_expert.cu
+index 07e3f5d..779cee6 100644
+--- a/engine/src/kernels/cuda/shared_expert.cu
++++ b/engine/src/kernels/cuda/shared_expert.cu
+@@ -164,7 +164,14 @@ __global__ void moe_combine_kernel(const float* __restrict__ parts, const float*
+ }  // namespace
+ 
+ void shared_expert_set_native_bf16(bool enabled) { native_bf16 = enabled; }
+-bool shared_expert_native_bf16_enabled() { return native_bf16; }
++bool shared_expert_native_bf16_enabled() {
++    static const int env_ov = [] {
++        const char* v = std::getenv("STRATA_SHARED_EXPERT_NATIVE_BF16");
++        if (v == nullptr || v[0] == '\0') return -1;
++        return v[0] != '0' ? 1 : 0;
++    }();
++    return env_ov >= 0 ? (env_ov != 0) : native_bf16;
++}
+ 
+ namespace {
+ __global__ void scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 06b3e94..d89e2ef 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -2223,14 +2223,30 @@ bool fp16_bufs(const MmqPlan& mp) { return mp.fallback || pf_wmma(); }
+ // OWN-I8: does a layer of this layout take the int8 expert groups on this device (the class rule or STRATA_EXPERT_I8=1, and the formats)?  A build without MMQ
+ // has no MMQ buffers when no layer takes the fused kernels (mmq_plan().any is false); the int8 groups need one row table of theirs (the identity ids_identity),
+ // which carve and bytes_needed then take on their own.
++bool pf_expert_batch_on() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_PF_EXPERT_BATCH");
++        return v != nullptr && std::atoi(v) != 0;
++    }();
++    return on;
++}
++int64_t pf_expert_batch_max_rows() {
++    static const int64_t cap = [] {
++        const char* v = std::getenv("STRATA_PF_EXPERT_BATCH_MAX_ROWS");
++        return v != nullptr ? (int64_t) std::atoll(v) : 0ll;
++    }();
++    return cap;
++}
+ bool i8_wants_identity() {
+     static const bool on = [] {
+         const auto& lay = strata::kernels::cpu::expert_layout();
+         if (!lay.native) return false;
++        const bool eb = pf_expert_batch_on();
+         for (const auto& f : lay.fmt) {
+             if (f.tail_off || f.had_gu || f.had_d) continue;
+             const strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+             if (strata::kernels::native_expert_i8_prompt(L, (int64_t) 1 << 20)) return true;
++            if (eb && strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) return true;
+         }
+         return false;
+     }();
+@@ -6698,6 +6714,31 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                 else
+                                     i8_l = strata::kernels::native_expert_i8_prompt(i8_L, i8_rows / i8_groups);
+                             }
++                            // Iter 8 STRATA_PF_EXPERT_BATCH: batch 16 IQ3_XXS/IQ3_S/IQ4_XS/Q4_K experts per launch via
++                            // existing i8grp::run(..., few=true) -> native_expert_grouped (cuts 256x5=1,280 -> 16x3=48 launches/layer).
++                            if (!i8_l && pf_expert_batch_on() && i8_same && i8_experts > 0 &&
++                                strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
++                                const int64_t max_avg = pf_expert_batch_max_rows();
++                                if (max_avg <= 0 || (i8_rows <= max_avg * i8_experts)) {
++                                    int64_t max_rows = 0;
++                                    for (size_t j = 0; j < order.size(); j += (size_t) MMQ_GROUP) {
++                                        const size_t je = std::min(order.size(), j + (size_t) MMQ_GROUP) - 1;
++                                        max_rows = std::max<int64_t>(max_rows, (int64_t) m.off[(size_t) order[je]] + m.cnt[(size_t) order[je]] - m.off[(size_t) order[j]]);
++                                    }
++                                    int64_t peer_max_rows = 0;
++                                    for (size_t j = 0; j < order_peer.size(); j += (size_t) MMQ_GROUP) {
++                                        const size_t je = std::min(order_peer.size(), j + (size_t) MMQ_GROUP) - 1;
++                                        peer_max_rows = std::max<int64_t>(peer_max_rows, (int64_t) m.off[(size_t) order_peer[je]] + m.cnt[(size_t) order_peer[je]] - m.off[(size_t) order_peer[j]]);
++                                    }
++                                    const bool peer_fit = order_peer.empty() ||
++                                                          (m.pp && strata::kernels::native_expert_scratch_bytes(peer_max_rows, kFF) <= (size_t) m.pp->G * (size_t) kFF2 * sizeof(float));
++                                    if ((order.empty() || strata::kernels::native_expert_scratch_bytes(max_rows, kFF) <= (size_t) rows_local * (size_t) kFF2 * sizeof(float)) &&
++                                        peer_fit) {
++                                        i8_l = true;
++                                        i8_few = true;
++                                    }
++                                }
++                            }
+                             if (i8_count_on() && i8_groups > 0) {
+                                 I8Count& c = i8_count();
+                                 c.min_avg = std::min<int64_t>(c.min_avg, i8_rows / i8_groups);

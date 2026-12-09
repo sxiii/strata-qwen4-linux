@@ -1,0 +1,50 @@
+{
+  "name": "profile_lt75_batch4_sweetspot",
+  "description": "Recommended multi-agent / multi-user sweet spot on RX 7900 XTX (24 GiB) + 96 GiB DDR4 RAM: 4 concurrent 64K sessions (256K total context) with 32K/slot VRAM-resident KV (avoids Windows WDDM prefill throttling seen at 48K/slot tiered), 10,240/10,240 resident experts, and 1.68 GiB free VRAM.",
+  "env": {
+    "STRATA_HIPBLASLT_TUNING": "$RECIPE_DIR/tuning/gfx1100-hipblaslt-100500-qwen4-2048-75row.txt"
+  },
+  "cli_args": [
+    "serve",
+    "--pack", "$MODEL_DIR/pack-iq3xxs-trunk40",
+    "--native", "$MODEL_DIR/qwen4-35b-a3b-iq3xxs-trunk40.gguf",
+    "--native-dense-gguf", "$MODEL_DIR/qwen4-35b-a3b-iq3xxs-trunk40.gguf",
+    "--ple-gguf", "$MODEL_DIR/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+    "--expert-profile", "$MODEL_DIR/expert-profile-40x256.bin",
+    "--expert-cache", "10240",
+    "--max-context", "65536",
+    "--kv", "int8",
+    "--kv-resident", "32768",
+    "--vram-reserve-mib", "768",
+    "--ple-io", "direct",
+    "--prefill", "8192",
+    "--mtp", "q4_0-dvocab",
+    "--mtp-draft-vocab", "$STRATA_DIR/data/draft_vocab_latin.bin",
+    "--spec", "7",
+    "--spec-min-p", "0.35",
+    "--lookup-chain", "4",
+    "--batch", "4",
+    "--batch-mtp",
+    "--conversation-cache-mib", "16384",
+    "--conversation-cache-slots", "4",
+    "--host", "127.0.0.1",
+    "--port", "8080"
+  ],
+  "expected_vram_free_mib": {
+    "startup": 1237,
+    "min_during_4x_lockstep": 1678
+  },
+  "measured_reference": {
+    "host_memory_type": "96 GiB DDR4",
+    "cold_4x_prompt_tokens": 195812,
+    "cold_agg_prefill_tok_s": 2901.3,
+    "lockstep_eff_concurrency": 3.69,
+    "lockstep_per_slot_decode_tok_s": 43.9,
+    "lockstep_true_agg_decode_tok_s": 162.0,
+    "lockstep_vs_1x_solo_ratio": 0.84,
+    "lockstep_wave_e2e_tok_s": 154.9,
+    "peak_host_ram_used_gib": 63.91,
+    "expert_evictions": 0,
+    "tdrs": 0
+  }
+}

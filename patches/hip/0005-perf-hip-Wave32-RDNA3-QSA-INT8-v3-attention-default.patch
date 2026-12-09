@@ -1,0 +1,668 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:52:03 +0100
+Subject: [PATCH 05/20] perf(hip): Wave32 RDNA3 QSA INT8 v3 attention default + opt-in union KV-reuse
+
+- Drop STRATA_ATTN_LANECELL=1 from gfx11 default switches (m0_lc0 cuts 24K T=8 QSA attention 3.253 -> 1.210 ms).
+- Add attn_chunk_q8_rdna_v3_kernel (default ON on gfx11/gfx12, toggle STRATA_QSA_V3=0/1):
+  register-cached qr[G][8], 9-shuffle DPP reduce8_dpp, vectorized uint2 V loads across 8 warps.
+  Cuts 24K T=8 QSA attention 3.253 -> 0.461 ms (7.06x vs LANECELL=1, 2.62x vs m0_lc0),
+  with +0 graph nodes, +0 MiB VRAM, max_diff <= 5.2e-8 vs m0_lc0, 100% bit-exact short & 18K.
+- Add standalone-verified T-query union-block KV-reuse (opt-in STRATA_QSA_UNION=1, default OFF):
+  fixed kv_sc[32][4] indexing (KV_Q8_GROUP=64 -> HD/64=4), volatile hash-table probes,
+  and overflow fallback; verified 33/33 cases (T=1..8, last-page boundary, non-resident -1
+  cells, overflow) at max_diff <= 3.3e-7 with 0 TDR.
+---
+ engine/include/strata/core/gfx11_extra.hpp |   1 -
+ engine/src/kernels/cuda/fused_gr.cu        |   2 +
+ engine/src/kernels/cuda/qsa_decode_attn.cu | 577 ++++++++++++++++++++-
+ 3 files changed, 578 insertions(+), 2 deletions(-)
+
+diff --git a/engine/include/strata/core/gfx11_extra.hpp b/engine/include/strata/core/gfx11_extra.hpp
+index 3dda23b..0e55c67 100644
+--- a/engine/include/strata/core/gfx11_extra.hpp
++++ b/engine/include/strata/core/gfx11_extra.hpp
+@@ -56,7 +56,6 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
+         {"STRATA_Q8_PACKED", "1"},
+         {"STRATA_Q6_PACKED", "1"},
+         {"STRATA_MMVF_ROWS", "1"},
+-        {"STRATA_ATTN_LANECELL", "1"},
+         {"STRATA_ATTN_MERGE_V2", "1"},
+         {"STRATA_EXPERT_V2", "1"},
+         {"STRATA_EXPERT_V2K", "1"},
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index c552431..9f283fa 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -37,6 +37,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
+                         unsigned long long* sb = nullptr, int si = 0);
+ void rdna_gr_init();
+ void rdna_q80_wmma_init();
++void qsa_union_init();
+ void rdna_gr_mark_bad(int dev);
+ }  // namespace strata::kernels
+ 
+@@ -5243,6 +5244,7 @@ void fused_gr_check() {
+     (void) gr_v3_default_on(dev);   // decided here, before any graph capture asks
+     rdna_gr_init();                 // HIP, STRATA_GR_FUSED=1: the fused read's barrier word, allocated outside any capture (#6730 / #6760)
+     rdna_q80_wmma_init();           // HIP, gfx11 WMMA split-K partial buffer, allocated outside any capture
++    qsa_union_init();               // HIP, gfx11 QSA T-query union KV-reuse workspace, allocated outside any capture
+     if (dev >= 0 && dev < 64 && rdna_gr_enabled()) {   // the rdna read (STRATA_GR_RDNA / STRATA_HIP_FAST_DEC on gfx11+)
+         std::string why;
+         const int r = rdna_gr_check(dev, &why);
+diff --git a/engine/src/kernels/cuda/qsa_decode_attn.cu b/engine/src/kernels/cuda/qsa_decode_attn.cu
+index 2b9a314..fa81529 100644
+--- a/engine/src/kernels/cuda/qsa_decode_attn.cu
++++ b/engine/src/kernels/cuda/qsa_decode_attn.cu
+@@ -5,7 +5,7 @@
+ #include "strata/core/geometry.hpp"
+ #include "strata/kernels/kv_q8.hpp"
+ #include "strata/kernels/kv_q4.hpp"
+-#if defined(STRATA_HIP_GFX906)
++#if defined(__HIPCC__)
+ #include "strata/kernels/gfx_arch.hpp"
+ #endif
+ 
+@@ -1033,6 +1033,506 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
+         attn_merge_kernel<<<dim3(n_head, n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn, stride);
+ }
+ 
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++// RDNA3/RDNA4 Wave32 QSA INT8 decode attention (Commit #3b):
++//   Part 3b-1: attn_chunk_q8_rdna_v3_kernel — caches qr[G][8] in registers, 9-shuffle DPP reduce8_dpp (G=8),
++//              and vectorized uint2 (8-byte) V loads across 8 warps (8x fewer V/scale instructions!).
++//   Part 3b-2: Exact T-query union-block KV-reuse (T=2..8, cap<=2051, kv_mode=1, !fp8):
++//              qsa_union_build_kernel -> attn_chunk_q8_union_kernel<T> (reads each K & V cell ONCE into 8.5 KB LDS
++//              for all T queries!) -> attn_merge_q8_union_kernel<T> (with exact in-kernel overflow fallback).
++__device__ __forceinline__ float reduce8_dpp(const float (&part)[8], int lane) {
++    float r4[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const bool hi = (lane & 16) != 0;
++        r4[i] = (hi ? part[i + 4] : part[i]) + shfl_x<true, 16>(hi ? part[i] : part[i + 4]);
++    }
++    float r2[2];
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        const bool hi = (lane & 8) != 0;
++        r2[i] = (hi ? r4[i + 2] : r4[i]) + shfl_x<true, 8>(hi ? r4[i] : r4[i + 2]);
++    }
++    const bool hi4 = (lane & 4) != 0;
++    float r1 = (hi4 ? r2[1] : r2[0]) + shfl_x<true, 4>(hi4 ? r2[0] : r2[1]);
++    r1 += shfl_x<true, 2>(r1);
++    r1 += shfl_x<true, 1>(r1);
++    return r1;
++}
++
++__global__ void __launch_bounds__(THREADS) attn_chunk_q8_rdna_v3_kernel(
++    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
++    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
++    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
++    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
++    ids += (size_t) blockIdx.z * (size_t) cap;
++    step += (size_t) blockIdx.z * kStepCount;
++    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
++    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
++    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
++
++    __shared__ union {
++        struct {
++            alignas(16) float sq[G][HD];
++            float sp[G][CHUNK];
++        } s1;
++        alignas(16) float vred[WARPS][2][HD];   // 16 KB (reuses sq+sp after softmax!)
++    } smem;
++    __shared__ alignas(16) float spt[CHUNK][G];
++    __shared__ long long srow[CHUNK];
++
++    const int n_ids = __ldg(step + kStepWidth);
++    const int chunk = (int) blockIdx.x, kvh = (int) blockIdx.y;
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
++    const int c0 = chunk * CHUNK;
++    const int n_here = min(CHUNK, n_ids - c0);
++    const int slot = kvh * n_chunks + chunk;
++    if (n_here <= 0) {
++        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
++        return;
++    }
++
++    for (int i = t; i < G * HD; i += THREADS)
++        smem.s1.sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
++    if (t < CHUNK) {
++        long long r = -1;
++        if (t < n_here) {
++            const int cell = ids[c0 + t];
++            const long long page = (long long) p.page_table[cell / page_size];
++            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
++        }
++        srow[t] = r;
++    }
++    __syncthreads();
++
++    float qr[G][8];
++#pragma unroll
++    for (int h = 0; h < G; ++h) {
++        const float4 qa = *reinterpret_cast<const float4*>(&smem.s1.sq[h][lane * 8]);
++        const float4 qb = *reinterpret_cast<const float4*>(&smem.s1.sq[h][lane * 8 + 4]);
++        qr[h][0] = qa.x; qr[h][1] = qa.y; qr[h][2] = qa.z; qr[h][3] = qa.w;
++        qr[h][4] = qb.x; qr[h][5] = qb.y; qr[h][6] = qb.z; qr[h][7] = qb.w;
++    }
++
++    for (int c = warp; c < CHUNK; c += WARPS) {
++        if (c >= n_here || srow[c] < 0) {
++            if (lane < G) smem.s1.sp[lane][c] = -FLT_MAX;
++            continue;
++        }
++        float k8[8];
++        load8<1>(p, false, srow[c], lane * 8, k8);
++        if constexpr (G == 8) {
++            float part[8];
++#pragma unroll
++            for (int h = 0; h < 8; ++h)
++                part[h] = k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
++                          k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
++            const float score = reduce8_dpp(part, lane);
++            if ((lane & 3) == 0) smem.s1.sp[lane >> 2][c] = score * scale;
++        } else {
++            float part[16];
++#pragma unroll
++            for (int h = 0; h < G; ++h)
++                part[h] = k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
++                          k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
++#pragma unroll
++            for (int h = G; h < 16; ++h) part[h] = 0.0f;
++            const float score = reduce12<true>(part, lane);
++            const int hd = head_of_lane(lane);
++            if ((lane & 1) == 0 && hd < G) smem.s1.sp[hd][c] = score * scale;
++        }
++    }
++    __syncthreads();
++
++    for (int h = warp; h < G; h += WARPS) {
++        const float a = smem.s1.sp[h][lane], b = smem.s1.sp[h][lane + 32];
++        const float m = warp_max_x<true>(fmaxf(a, b));
++        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
++        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
++        spt[lane][h] = ea;
++        spt[lane + 32][h] = eb;
++        const float l = warp_sum_x<true>(ea + eb);
++        if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
++    }
++    __syncthreads();
++
++    // Vectorized uint2 (8-byte) V load across 8 warps (each warp owns 8 cells, each lane owns 8 dims = 1 uint2 + 1 v_scale!).
++    float vacc[G][8];
++#pragma unroll
++    for (int h = 0; h < G; ++h)
++#pragma unroll
++        for (int j = 0; j < 8; ++j) vacc[h][j] = 0.0f;
++
++    const int d0 = lane * 8;
++    const int sc_g = d0 / KV_Q8_GROUP;
++    for (int c = warp; c < n_here; c += WARPS) {
++        const long long r = srow[c];
++        if (r < 0) continue;
++        const uint2 raw = *reinterpret_cast<const uint2*>(p.v_q + r * HD + d0);
++        const int8_t* vc = reinterpret_cast<const int8_t*>(&raw);
++        const float sc = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + sc_g]));
++        float vf[8];
++#pragma unroll
++        for (int j = 0; j < 8; ++j) vf[j] = Q8_CODE(p, vc[j]) * sc;
++#pragma unroll
++        for (int h = 0; h < G; ++h) {
++            const float w = spt[c][h];
++#pragma unroll
++            for (int j = 0; j < 8; ++j) vacc[h][j] = fmaf(w, vf[j], vacc[h][j]);
++        }
++    }
++
++    // Reduce 8 warps via 16 KB vred[WARPS][2][HD] in G/2 passes (coalesced float4 writes).
++#pragma unroll
++    for (int hb = 0; hb < G; hb += 2) {
++        __syncthreads();
++#pragma unroll
++        for (int hi = 0; hi < 2; ++hi) {
++            *reinterpret_cast<float4*>(&smem.vred[warp][hi][d0]) =
++                make_float4(vacc[hb + hi][0], vacc[hb + hi][1], vacc[hb + hi][2], vacc[hb + hi][3]);
++            *reinterpret_cast<float4*>(&smem.vred[warp][hi][d0 + 4]) =
++                make_float4(vacc[hb + hi][4], vacc[hb + hi][5], vacc[hb + hi][6], vacc[hb + hi][7]);
++        }
++        __syncthreads();
++#pragma unroll
++        for (int hi = 0; hi < 2; ++hi) {
++            float s = 0.0f;
++#pragma unroll
++            for (int w = 0; w < WARPS; ++w) s += smem.vred[w][hi][t];
++            part_acc[((size_t) slot * G + (hb + hi)) * HD + t] = s;
++        }
++    }
++}
++
++// Part 3b-2: Exact T-query union-block KV-reuse (T=2..8, cap<=2051, kv_mode=1, !fp8).
++constexpr int kUnionMaxT = 8;
++constexpr int kUnionHashSlots = 4096;
++constexpr int kUnionMaxBlocks = 1536;          // up to 6,144 unique cells (T=8 down to 50% overlap!)
++constexpr int kUnionBlocksPerChunk = 8;        // 8 blocks * 4 cells = 32 cells per chunk -> 140..190 active WGs on 96 CUs!
++constexpr int kUnionChunkCells = kUnionBlocksPerChunk * 4;
++constexpr int kUnionMaxChunks = kUnionMaxBlocks / kUnionBlocksPerChunk;   // 192 chunks
++
++struct QsaUnionWs {
++    int32_t* u_bid = nullptr;       // [kUnionMaxBlocks]
++    uint32_t* u_cmask = nullptr;    // [kUnionMaxBlocks] (4 bytes: byte r = 8-bit query mask for cell 4*bid + r)
++    int32_t* u_meta = nullptr;      // [0] = n_blocks, [1] = overflow_flag
++    float* u_part_acc = nullptr;    // [kUnionMaxT * n_head * kUnionMaxChunks * HD]
++    float* u_part_m = nullptr;      // [kUnionMaxT * n_head * kUnionMaxChunks]
++    float* u_part_l = nullptr;      // [kUnionMaxT * n_head * kUnionMaxChunks]
++    int n_head = 0;
++    bool ready = false;
++};
++QsaUnionWs g_union_ws[64] = {};
++
++__global__ void __launch_bounds__(256) qsa_union_build_kernel(
++    const int32_t* __restrict__ ids, const int32_t* __restrict__ steps, int cap, int n_q,
++    int32_t* __restrict__ u_bid, uint32_t* __restrict__ u_cmask, int32_t* __restrict__ u_meta) {
++    __shared__ int32_t ht_key[kUnionHashSlots];
++    __shared__ uint32_t ht_val[kUnionHashSlots];
++    __shared__ uint32_t s_cnt;
++    const int t = threadIdx.x;
++    for (int i = t; i < kUnionHashSlots; i += 256) { ht_key[i] = -1; ht_val[i] = 0u; }
++    if (t == 0) s_cnt = 0u;
++    __syncthreads();
++
++    for (int q = 0; q < n_q; ++q) {
++        const int n_ids = min(cap, __ldg(steps + q * kStepCount + kStepWidth));
++        const int32_t* qids = ids + (size_t) q * cap;
++        for (int j = t; j < n_ids; j += 256) {
++            const int32_t cell = qids[j];
++            if (cell < 0) continue;
++            const int32_t bid = cell >> 2;
++            const uint32_t bit = 1u << ((cell & 3) * 8 + q);
++            uint32_t slot = ((uint32_t) bid * 2654435761u) & (kUnionHashSlots - 1);
++            bool ok = false;
++            for (int probe = 0; probe < kUnionHashSlots; ++probe) {
++                const int32_t cur = *reinterpret_cast<const volatile int32_t*>(&ht_key[slot]);
++                if (cur == bid) { atomicOr(&ht_val[slot], bit); ok = true; break; }
++                if (cur == -1) {
++                    const int32_t prev = atomicCAS(&ht_key[slot], -1, bid);
++                    if (prev == -1 || prev == bid) { atomicOr(&ht_val[slot], bit); ok = true; break; }
++                }
++                slot = (slot + 1u) & (kUnionHashSlots - 1);
++            }
++            if (!ok) atomicOr(&s_cnt, 0x80000000u);
++        }
++    }
++    __syncthreads();
++
++    for (int i = t; i < kUnionHashSlots; i += 256) {
++        const int32_t bid = ht_key[i];
++        if (bid >= 0) {
++            const uint32_t pos = atomicAdd(&s_cnt, 1u);
++            if (pos < (uint32_t) kUnionMaxBlocks) {
++                u_bid[pos] = bid;
++                u_cmask[pos] = ht_val[i];
++            }
++        }
++    }
++    __syncthreads();
++    if (t == 0) {
++        const bool ov = (s_cnt > (uint32_t) kUnionMaxBlocks);
++        u_meta[0] = ov ? 0 : (int32_t) s_cnt;
++        u_meta[1] = ov ? 1 : 0;
++    }
++}
++
++template <int T>
++__global__ void __launch_bounds__(THREADS) attn_chunk_q8_union_kernel(
++    const float* __restrict__ q_all, QsaAttnPools p, const int32_t* __restrict__ u_bid,
++    const uint32_t* __restrict__ u_cmask, const int32_t* __restrict__ u_meta, int n_kv_heads, int page_size,
++    float scale, float* __restrict__ u_part_acc, float* __restrict__ u_part_m, float* __restrict__ u_part_l) {
++    if (u_meta[1] != 0) return;
++    const int ub = u_meta[0];
++    const int chunk = (int) blockIdx.x, kvh = (int) blockIdx.y;
++    const int b0 = chunk * kUnionBlocksPerChunk;
++    const int nb_here = min(kUnionBlocksPerChunk, ub - b0);
++    if (nb_here <= 0) return;
++    const int n_here = nb_here * 4;   // <= 32 cells
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
++    const int n_head = n_kv_heads * G;
++
++    constexpr int kKvScaleGroups = HD / KV_Q8_GROUP;                        // 256 / 64 = 4 scales per row
++    static_assert(kUnionChunkCells * kKvScaleGroups <= THREADS, "kv_sc staging exceeds THREADS");
++    __shared__ alignas(16) int8_t kv_q[kUnionChunkCells][HD];             // 8 KB (reused K -> V!)
++    __shared__ float kv_sc[kUnionChunkCells][kKvScaleGroups];             // 512 B (reused K -> V!)
++    __shared__ alignas(16) float spt[T][kUnionChunkCells][G];             // T * 1 KB (8 KB at T=8)
++    __shared__ long long srow[kUnionChunkCells];
++    __shared__ uint8_t scmask[kUnionChunkCells];
++
++    if (t < kUnionChunkCells) {
++        long long r = -1;
++        uint8_t qm = 0;
++        const int bi = t >> 2, rem = t & 3;
++        if (bi < nb_here) {
++            const int32_t bid = u_bid[b0 + bi];
++            const uint32_t cm = u_cmask[b0 + bi];
++            qm = (uint8_t) ((cm >> (rem * 8)) & 0xffu);
++            if (qm != 0) {
++                const int cell = (bid << 2) + rem;
++                const long long page = (long long) p.page_table[cell / page_size];
++                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
++                else qm = 0;
++            }
++        }
++        srow[t] = r;
++        scmask[t] = qm;
++    }
++    __syncthreads();
++
++    // Stage 32 K rows ONCE from HBM into LDS via coalesced 16-byte uint4 loads (2 loads/thread!).
++    for (int idx = t; idx < kUnionChunkCells * (HD / 16); idx += THREADS) {
++        const int c = idx >> 4, u = idx & 15;
++        const long long r = srow[c];
++        if (r >= 0)
++            reinterpret_cast<uint4*>(kv_q[c])[u] = reinterpret_cast<const uint4*>(p.k_q + r * HD)[u];
++    }
++    if (t < kUnionChunkCells * kKvScaleGroups) {
++        const int c = t / kKvScaleGroups, g = t % kKvScaleGroups;
++        const long long r = srow[c];
++        kv_sc[c][g] = (r >= 0) ? __half2float(__ushort_as_half(p.k_scale[r * kKvScaleGroups + g])) : 0.0f;
++    }
++    __syncthreads();
++
++    // Score ALL T queries x G heads against LDS-resident K (ZERO HBM reads! 4 tasks/query across 8 warps).
++    const int d0 = lane * 8;
++    const int sc_g = d0 / KV_Q8_GROUP;
++    for (int task = warp; task < T * 4; task += WARPS) {
++        const int qi = task >> 2;
++        const int c_start = (task & 3) * 8;
++        const float* qbase = q_all + ((size_t) qi * n_head + (size_t) kvh * G) * HD;
++        float qr[G][8];
++#pragma unroll
++        for (int h = 0; h < G; ++h) {
++            const float4 qa = *reinterpret_cast<const float4*>(qbase + (size_t) h * HD + d0);
++            const float4 qb = *reinterpret_cast<const float4*>(qbase + (size_t) h * HD + d0 + 4);
++            qr[h][0] = qa.x; qr[h][1] = qa.y; qr[h][2] = qa.z; qr[h][3] = qa.w;
++            qr[h][4] = qb.x; qr[h][5] = qb.y; qr[h][6] = qb.z; qr[h][7] = qb.w;
++        }
++        const uint8_t qbit = (uint8_t) (1u << qi);
++        for (int ci = 0; ci < 8; ++ci) {
++            const int c = c_start + ci;
++            if (c >= n_here || (scmask[c] & qbit) == 0) {
++                if (lane < G) spt[qi][c][lane] = -FLT_MAX;
++                continue;
++            }
++            const uint2 raw = *reinterpret_cast<const uint2*>(&kv_q[c][d0]);
++            const int8_t* kc = reinterpret_cast<const int8_t*>(&raw);
++            const float sc = kv_sc[c][sc_g];
++            float k8[8];
++#pragma unroll
++            for (int j = 0; j < 8; ++j) k8[j] = (float) kc[j] * sc;
++            if constexpr (G == 8) {
++                float part[8];
++#pragma unroll
++                for (int h = 0; h < 8; ++h)
++                    part[h] = k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
++                              k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
++                const float score = reduce8_dpp(part, lane);
++                if ((lane & 3) == 0) spt[qi][c][lane >> 2] = score * scale;
++            } else {
++                float part[16];
++#pragma unroll
++                for (int h = 0; h < G; ++h)
++                    part[h] = k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
++                              k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
++#pragma unroll
++                for (int h = G; h < 16; ++h) part[h] = 0.0f;
++                const float score = reduce12<true>(part, lane);
++                const int hd = head_of_lane(lane);
++                if ((lane & 1) == 0 && hd < G) spt[qi][c][hd] = score * scale;
++            }
++        }
++    }
++    __syncthreads();
++
++    // Per-(query, head) chunk softmax across 32 cells -> spt[qi][c][h] holds exp weights; write part_m & part_l.
++    const int slot = kvh * kUnionMaxChunks + chunk;
++    const size_t q_ml_stride = (size_t) n_head * kUnionMaxChunks;
++    for (int idx = warp; idx < T * G; idx += WARPS) {
++        const int qi = idx / G, h = idx % G;
++        const float a = (lane < n_here) ? spt[qi][lane][h] : -FLT_MAX;
++        const float m = warp_max_x<true>(a);
++        const float e = (lane < n_here && a > -FLT_MAX) ? __expf(a - m) : 0.0f;
++        spt[qi][lane][h] = e;
++        const float l = warp_sum_x<true>(e);
++        if (lane == 0) {
++            u_part_m[qi * q_ml_stride + (size_t) slot * G + h] = m;
++            u_part_l[qi * q_ml_stride + (size_t) slot * G + h] = l;
++        }
++    }
++    __syncthreads();
++
++    // Stage 32 V rows ONCE from HBM into the SAME 8.5 KB LDS buffer!
++    for (int idx = t; idx < kUnionChunkCells * (HD / 16); idx += THREADS) {
++        const int c = idx >> 4, u = idx & 15;
++        const long long r = srow[c];
++        if (r >= 0)
++            reinterpret_cast<uint4*>(kv_q[c])[u] = reinterpret_cast<const uint4*>(p.v_q + r * HD)[u];
++    }
++    if (t < kUnionChunkCells * kKvScaleGroups) {
++        const int c = t / kKvScaleGroups, g = t % kKvScaleGroups;
++        const long long r = srow[c];
++        kv_sc[c][g] = (r >= 0) ? __half2float(__ushort_as_half(p.v_scale[r * kKvScaleGroups + g])) : 0.0f;
++    }
++    __syncthreads();
++
++    // Fold V from LDS for ALL T queries x G heads (ZERO HBM reads! Coalesced float4 stores to u_part_acc).
++    const size_t q_acc_stride = q_ml_stride * HD;
++    for (int idx = warp; idx < T * G; idx += WARPS) {
++        const int qi = idx / G, h = idx % G;
++        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        for (int c = 0; c < n_here; ++c) {
++            const float w = spt[qi][c][h];
++            if (w == 0.0f) continue;
++            const float wsc = w * kv_sc[c][sc_g];
++            const uint2 raw = *reinterpret_cast<const uint2*>(&kv_q[c][d0]);
++            const int8_t* vc = reinterpret_cast<const int8_t*>(&raw);
++#pragma unroll
++            for (int j = 0; j < 8; ++j) acc[j] = fmaf(wsc, (float) vc[j], acc[j]);
++        }
++        float* dst = u_part_acc + qi * q_acc_stride + ((size_t) slot * G + h) * HD + d0;
++        *reinterpret_cast<float4*>(dst) = make_float4(acc[0], acc[1], acc[2], acc[3]);
++        *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
++    }
++}
++
++__global__ void __launch_bounds__(HD) attn_merge_q8_union_kernel(
++    const float* __restrict__ q_all, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
++    int cap, int n_kv_heads, int page_size, float scale, const int32_t* __restrict__ u_meta,
++    const float* __restrict__ u_part_acc, const float* __restrict__ u_part_m, const float* __restrict__ u_part_l,
++    float* __restrict__ attn) {
++    const int h = (int) blockIdx.x;
++    const int qi = (int) blockIdx.y;
++    const int kvh = h / G, hl = h % G;
++    const int n_head = n_kv_heads * G;
++    const int d = threadIdx.x;
++
++    if (u_meta[1] != 0) {
++        // Rare overflow fallback (UB > 1536 blocks = >6,144 unique cells): exact direct attention over ids[qi]!
++        __shared__ float wsum[WARPS];
++        const int lane = d & 31, warp = d >> 5;
++        const int n_ids = min(cap, __ldg(steps + qi * kStepCount + kStepWidth));
++        const int32_t* qids = ids + (size_t) qi * cap;
++        const float qd = q_all[((size_t) qi * n_head + h) * HD + d];
++        float M = -FLT_MAX, L = 0.0f, acc = 0.0f;
++        for (int j = 0; j < n_ids; ++j) {
++            const int cell = qids[j];
++            if (cell < 0) continue;
++            const long long page = (long long) p.page_table[cell / page_size];
++            if (page < 0) continue;
++            const long long r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
++            const float ksc = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
++            float prod = qd * ((float) p.k_q[r * HD + d] * ksc);
++            prod = warp_sum_x<true>(prod);
++            if (lane == 0) wsum[warp] = prod;
++            __syncthreads();
++            float s = 0.0f;
++#pragma unroll
++            for (int w = 0; w < WARPS; ++w) s += wsum[w];
++            s *= scale;
++            const float vsc = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
++            const float vd = (float) p.v_q[r * HD + d] * vsc;
++            const float m_new = fmaxf(M, s);
++            const float alpha = (M == -FLT_MAX) ? 0.0f : __expf(M - m_new);
++            const float beta = __expf(s - m_new);
++            L = fmaf(L, alpha, beta);
++            acc = fmaf(acc, alpha, beta * vd);
++            M = m_new;
++            __syncthreads();
++        }
++        attn[((size_t) qi * n_head + h) * HD + d] = L > 0.0f ? acc / L : 0.0f;
++        return;
++    }
++
++    const int n_act = (u_meta[0] + kUnionBlocksPerChunk - 1) / kUnionBlocksPerChunk;
++    const size_t q_ml_stride = (size_t) n_head * kUnionMaxChunks;
++    const size_t q_acc_stride = q_ml_stride * HD;
++    const float* pm = u_part_m + qi * q_ml_stride + (size_t) kvh * kUnionMaxChunks * G + hl;
++    const float* pl = u_part_l + qi * q_ml_stride + (size_t) kvh * kUnionMaxChunks * G + hl;
++    const float* pa = u_part_acc + qi * q_acc_stride + ((size_t) kvh * kUnionMaxChunks * G + hl) * HD + d;
++
++    float M = -FLT_MAX;
++    int c = 0;
++    for (; c + kMergeU <= n_act; c += kMergeU) merge_max_block<kMergeU, false>(pm, c, n_act, M);
++    if (c < n_act) merge_max_block<kMergeU, true>(pm, c, n_act, M);
++    float L = 0.0f, acc = 0.0f;
++    c = 0;
++    for (; c + kMergeU <= n_act; c += kMergeU) merge_sum_block<kMergeU, false>(pm, pl, pa, c, n_act, M, L, acc);
++    if (c < n_act) merge_sum_block<kMergeU, true>(pm, pl, pa, c, n_act, M, L, acc);
++    attn[((size_t) qi * n_head + h) * HD + d] = L > 0.0f ? acc / L : 0.0f;
++}
++
++static bool attn_rdna_v3_on() {
++    static const int env = [] {
++        const char* v = std::getenv("STRATA_QSA_V3");
++        if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_ATTN_RDNA_V3");
++        if (v == nullptr || v[0] == '\0') return -1;
++        return std::atoi(v) != 0 ? 1 : 0;
++    }();
++    if (env == 0) return false;
++    if (env == 1) return true;
++    static int ok[64] = {};
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
++    if (ok[dev] == 0) {
++        hipDeviceProp_t p{};
++        ok[dev] = (hipGetDeviceProperties(&p, dev) == hipSuccess &&
++                   (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
++    }
++    return ok[dev] == 2;
++}
++
++static bool attn_union_on() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_QSA_UNION");
++        if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_ATTN_UNION");
++        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
++    }();
++    return on;
++}
++#endif
++
+ // qsa_decode_attn_batch's chunk pass: `n_q` queries' partials into `scratch` (one stride each).  `kernel` < 0 is the
+ // environment's choice (lane cell, gfx906 swizzle, STRATA_ATTN_DAILY / PR #540); 0 is attn_chunk_kernel and 1 PR #540's
+ // kernel where it is built (the parity harness: never the environment).
+@@ -1110,6 +1610,12 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
+         attn_chunk_q8_v3_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+                                                           scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+     else
++#elif !defined(STRATA_HIP_GFX906)
++    if (kernel < 0 && kv_mode == 1 && attn_rdna_v3_on())
++        attn_chunk_q8_rdna_v3_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
++                                                               (int) s.page_size, scale, part_acc, part_m, part_l,
++                                                               n_chunks, (int) cap, stride);
++    else
+ #endif
+     if (kv_mode == 3)
+         STRATA_ATTN_CHUNK_SEL(3, pre)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+@@ -1142,6 +1648,38 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
+ 
+ }  // namespace
+ 
++void qsa_union_init() {
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++    if (!attn_union_on()) return;
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
++    QsaUnionWs& ws = g_union_ws[dev];
++    if (ws.ready) return;
++    const int n_head = (int) strata::core::kCompiledGeometry.n_head;
++    const size_t acc_floats = (size_t) kUnionMaxT * n_head * kUnionMaxChunks * HD;
++    const size_t ml_floats = (size_t) kUnionMaxT * n_head * kUnionMaxChunks;
++    bool ok = cudaMalloc(&ws.u_bid, (size_t) kUnionMaxBlocks * sizeof(int32_t)) == cudaSuccess &&
++              cudaMalloc(&ws.u_cmask, (size_t) kUnionMaxBlocks * sizeof(uint32_t)) == cudaSuccess &&
++              cudaMalloc(&ws.u_meta, 16 * sizeof(int32_t)) == cudaSuccess &&
++              cudaMalloc(&ws.u_part_acc, acc_floats * sizeof(float)) == cudaSuccess &&
++              cudaMalloc(&ws.u_part_m, ml_floats * sizeof(float)) == cudaSuccess &&
++              cudaMalloc(&ws.u_part_l, ml_floats * sizeof(float)) == cudaSuccess;
++    if (!ok) {
++        (void) cudaGetLastError();
++        if (ws.u_bid) cudaFree(ws.u_bid);
++        if (ws.u_cmask) cudaFree(ws.u_cmask);
++        if (ws.u_meta) cudaFree(ws.u_meta);
++        if (ws.u_part_acc) cudaFree(ws.u_part_acc);
++        if (ws.u_part_m) cudaFree(ws.u_part_m);
++        if (ws.u_part_l) cudaFree(ws.u_part_l);
++        ws = QsaUnionWs{};
++        return;
++    }
++    ws.n_head = n_head;
++    ws.ready = true;
++#endif
++}
++
+ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+     if (n_q <= 0) return;
+@@ -1151,6 +1689,43 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
+         std::exit(1);
+     }
+     cudaStream_t st = (cudaStream_t) stream;
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++    if (n_q >= 2 && n_q <= kUnionMaxT && cap <= 2051 && attn_kv_mode(pools) == 1 && !qsa_pools_fp8(pools) &&
++        !lane_cell_attn() && attn_union_on()) {
++        int dev = 0;
++        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
++            if (!g_union_ws[dev].ready) {
++                cudaStreamCaptureStatus cs_stat = cudaStreamCaptureStatusNone;
++                if (cudaStreamIsCapturing(st, &cs_stat) == cudaSuccess && cs_stat == cudaStreamCaptureStatusNone)
++                    qsa_union_init();
++            }
++            const QsaUnionWs& ws = g_union_ws[dev];
++            if (ws.ready && ws.n_head == (int) s.n_head) {
++                const float scale = 1.0f / sqrtf((float) HD);
++                qsa_union_build_kernel<<<1, 256, 0, st>>>(ids, steps, (int) cap, (int) n_q, ws.u_bid, ws.u_cmask, ws.u_meta);
++                const dim3 ugrid((unsigned) kUnionMaxChunks, (unsigned) s.n_head_kv);
++                switch (n_q) {
++                    case 2: attn_chunk_q8_union_kernel<2><<<ugrid, THREADS, 0, st>>>(q, pools, ws.u_bid, ws.u_cmask, ws.u_meta, (int) s.n_head_kv, (int) s.page_size, scale, ws.u_part_acc, ws.u_part_m, ws.u_part_l); break;
++                    case 3: attn_chunk_q8_union_kernel<3><<<ugrid, THREADS, 0, st>>>(q, pools, ws.u_bid, ws.u_cmask, ws.u_meta, (int) s.n_head_kv, (int) s.page_size, scale, ws.u_part_acc, ws.u_part_m, ws.u_part_l); break;
++                    case 4: attn_chunk_q8_union_kernel<4><<<ugrid, THREADS, 0, st>>>(q, pools, ws.u_bid, ws.u_cmask, ws.u_meta, (int) s.n_head_kv, (int) s.page_size, scale, ws.u_part_acc, ws.u_part_m, ws.u_part_l); break;
++                    case 5: attn_chunk_q8_union_kernel<5><<<ugrid, THREADS, 0, st>>>(q, pools, ws.u_bid, ws.u_cmask, ws.u_meta, (int) s.n_head_kv, (int) s.page_size, scale, ws.u_part_acc, ws.u_part_m, ws.u_part_l); break;
++                    case 6: attn_chunk_q8_union_kernel<6><<<ugrid, THREADS, 0, st>>>(q, pools, ws.u_bid, ws.u_cmask, ws.u_meta, (int) s.n_head_kv, (int) s.page_size, scale, ws.u_part_acc, ws.u_part_m, ws.u_part_l); break;
++                    case 7: attn_chunk_q8_union_kernel<7><<<ugrid, THREADS, 0, st>>>(q, pools, ws.u_bid, ws.u_cmask, ws.u_meta, (int) s.n_head_kv, (int) s.page_size, scale, ws.u_part_acc, ws.u_part_m, ws.u_part_l); break;
++                    default: attn_chunk_q8_union_kernel<8><<<ugrid, THREADS, 0, st>>>(q, pools, ws.u_bid, ws.u_cmask, ws.u_meta, (int) s.n_head_kv, (int) s.page_size, scale, ws.u_part_acc, ws.u_part_m, ws.u_part_l); break;
++                }
++                attn_merge_q8_union_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
++                    q, pools, ids, steps, (int) cap, (int) s.n_head_kv, (int) s.page_size, scale, ws.u_meta,
++                    ws.u_part_acc, ws.u_part_m, ws.u_part_l, attn);
++                const cudaError_t eu = cudaGetLastError();
++                if (eu != cudaSuccess) {
++                    std::fprintf(stderr, "qsa_decode_attn_batch (union): %s\n", cudaGetErrorString(eu));
++                    std::exit(1);
++                }
++                return;
++            }
++        }
++    }
++#endif
+     launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
+     launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
+     const cudaError_t e = cudaGetLastError();

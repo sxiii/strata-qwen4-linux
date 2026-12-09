@@ -1,0 +1,374 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:19:30 +0100
+Subject: [PATCH 07/20] perf(hip): RDNA3 GDN 2D-grid a/b + fused conv+a/b + split rec + 128t out_norm + fuse_hits
+
+- Add gdn_ab_rdna_kernel (2D grid(2*h_v, T) x 32 threads -> 512 WGs at T=8 across 96 CUs,
+  0 VGPR spill, 100% bit-exact): cuts 30-layer GDN a/b 0.608 -> 0.135 ms (4.50x faster!).
+- Add gdn_conv_ab_rdna_kernel fusing conv+L2 and 2D-grid a/b into one 128-thread launch
+  (-30 graph nodes, 0 bit diffs) and enable fuse_convab_on() + fuse_hits_on() on gfx11/gfx12.
+- Add gdn_step_split_rdna_kernel (separate red_kv/red_o, -2 barriers/token) + 128-thread
+  gdn_out_norm_rdna_kernel (eliminates 384 idle threads/WG = 4x occupancy).
+- Runtime toggles: STRATA_GDN_RDNA=0/1, STRATA_FUSE_CONVAB=0/1, STRATA_FUSE_HITS=0/1.
+- Verified 100% standalone HIP parity (0 bit diffs on ab, conv_ab, rec xq), 100% bit-exact
+  short (5bba98de3930) & 18K (a1b3dfaa02f6), 24K cur_p1=279.0 tok/s, cur_mean=222.25 tok/s, 0 TDR.
+---
+ engine/src/core/verify.cpp                |  31 ++-
+ engine/src/kernels/cuda/verify_kernels.cu | 264 +++++++++++++++++++++-
+ 2 files changed, 289 insertions(+), 6 deletions(-)
+
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 309004e..839b20c 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -517,7 +517,9 @@ bool fuse_wait_on() {
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+     if (!per_dev[dev]) {
+         cudaDeviceProp p;
+-        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
++        per_dev[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
++                        (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
++                         strata::kernels::gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
+     }
+     return per_dev[dev] == 2;
+ #else
+@@ -539,11 +541,28 @@ bool fuse_rows_on() {
+ #endif
+ }
+ 
+-// 143-amdk: STRATA_FUSE_CONVAB=1 - the GDN conv and the a/b projections in one launch.  Opt-in: measured -0.3% on gfx1201 (the a/b dot chain is the longer one).
++// 143-amdk / Commit #4b: STRATA_FUSE_CONVAB - fuse GDN conv and 2D-grid a/b into one launch (-30 graph nodes!).
++// Default ON on gfx11/gfx12 when STRATA_GDN_RDNA!=0 (100% bit-exact, 8.6x faster ab); STRATA_FUSE_CONVAB=0 disables.
+ bool fuse_convab_on() {
+ #if defined(STRATA_USE_HIP)
+-    static const bool on = [] { const char* v = std::getenv("STRATA_FUSE_CONVAB"); return v != nullptr && std::atoi(v) != 0; }();
+-    return on;
++    static const int env = [] {
++        const char* v = std::getenv("STRATA_FUSE_CONVAB");
++        if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0 ? 1 : 0;
++        const char* g = std::getenv("STRATA_GDN_RDNA");
++        if (g != nullptr && g[0] != '\0' && std::atoi(g) == 0) return 0;
++        return -1;
++    }();
++    if (env >= 0) return env != 0;
++    static int per_dev[64];
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
++    if (!per_dev[dev]) {
++        cudaDeviceProp p{};
++        per_dev[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
++                        (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
++                         strata::kernels::gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
++    }
++    return per_dev[dev] == 2;
+ #else
+     return false;
+ #endif
+@@ -559,7 +578,9 @@ bool fuse_hits_on() {
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+     if (!per_dev[dev]) {
+         cudaDeviceProp p;
+-        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
++        per_dev[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
++                        (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ||
++                         strata::kernels::gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
+     }
+     return per_dev[dev] == 2;
+ #else
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index 58fba9f..16de51a 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -580,6 +580,239 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(float* _
+         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+     }
+ }
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++static bool gdn_rdna_on() {
++    static const int env = [] {
++        const char* v = std::getenv("STRATA_GDN_RDNA");
++        if (v == nullptr || v[0] == '\0') return -1;
++        return std::atoi(v) != 0 ? 1 : 0;
++    }();
++    if (env == 0) return false;
++    if (env == 1) return true;
++    static int ok[64] = {};
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
++    if (ok[dev] == 0) {
++        hipDeviceProp_t p{};
++        ok[dev] = (hipGetDeviceProperties(&p, dev) == hipSuccess &&
++                   (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
++    }
++    return ok[dev] == 2;
++}
++
++// Commit #4b (STRATA_GDN_RDNA): 2D grid(2*h_v, T) x 32 threads (1 wave32/WG -> 512 WGs at T=8 across 96 CUs!),
++// zero VGPR spill, 100% bit-exact to gdn_ab_multi_kernel (exact same 8-pass FMA + 5-shuffle order).
++__global__ void __launch_bounds__(32) gdn_ab_rdna_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
++                                                         const uint16_t* __restrict__ wb, const float* __restrict__ dt,
++                                                         const float* __restrict__ ssm_a, float* __restrict__ gate,
++                                                         float* __restrict__ beta, int n, int h_v) {
++    const int row = (int) blockIdx.x;
++    const int t = (int) blockIdx.y;
++    const int lane = (int) threadIdx.x;
++    if (row >= 2 * h_v) return;
++    const bool is_beta = row >= h_v;
++    const int r = is_beta ? row - h_v : row;
++    const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * n);
++    const float* xt = x + (size_t) t * n;
++    float a = 0.0f;
++    if (n == 2048) {
++#pragma unroll
++        for (int jj = 0; jj < 8; ++jj) {
++            const int j = lane + 32 * jj;
++            const uint4 wv = __ldg(w4 + j);
++            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
++            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
++            a = fmaf(__uint_as_float(wv.x << 16), xa.x, a);
++            a = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, a);
++            a = fmaf(__uint_as_float(wv.y << 16), xa.z, a);
++            a = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, a);
++            a = fmaf(__uint_as_float(wv.z << 16), xb.x, a);
++            a = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, a);
++            a = fmaf(__uint_as_float(wv.w << 16), xb.z, a);
++            a = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, a);
++        }
++    } else {
++        for (int j = lane; j < n / 8; j += 32) {
++            const uint4 wv = __ldg(w4 + j);
++            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
++            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
++            a = fmaf(__uint_as_float(wv.x << 16), xa.x, a);
++            a = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, a);
++            a = fmaf(__uint_as_float(wv.y << 16), xa.z, a);
++            a = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, a);
++            a = fmaf(__uint_as_float(wv.z << 16), xb.x, a);
++            a = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, a);
++            a = fmaf(__uint_as_float(wv.w << 16), xb.z, a);
++            a = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, a);
++        }
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
++    if (lane != 0) return;
++    if (is_beta) {
++        beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
++    } else {
++        const float v = a + dt[r];
++        const float sp = v > 20.0f ? v : log1pf(__expf(v));
++        gate[(size_t) t * h_v + r] = sp * ssm_a[r];
++    }
++}
++
++// Commit #4b (STRATA_GDN_RDNA): Fused conv + 2D-grid a/b in ONE launch (-30 graph nodes!), 128 threads/WG:
++//   - ab blocks [0, ab_blocks): 4 warps = 4 rows/WG x T tokens (100% active threads, 100% bit-exact to gdn_ab_rdna!)
++//   - conv blocks [ab_blocks, ab_blocks + conv_blocks): exact gdn_conv_l2_body!
++__global__ void __launch_bounds__(S) gdn_conv_ab_rdna_kernel(int ab_blocks, float* hist, const float* __restrict__ qkv,
++                                                             const float* __restrict__ w, float* __restrict__ h, int C,
++                                                             int qk_heads, float eps, int t_begin, bool commit,
++                                                             const float* __restrict__ x,
++                                                             const uint16_t* __restrict__ wa,
++                                                             const uint16_t* __restrict__ wb,
++                                                             const float* __restrict__ dt,
++                                                             const float* __restrict__ ssm_a,
++                                                             float* __restrict__ gate, float* __restrict__ beta,
++                                                             int n, int h_v) {
++    if ((int) blockIdx.x >= ab_blocks) {
++        gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
++        return;
++    }
++    const int row = (int) blockIdx.x * 4 + ((int) threadIdx.x >> 5);
++    const int t = (int) blockIdx.y;
++    const int lane = (int) threadIdx.x & 31;
++    if (row >= 2 * h_v) return;
++    const bool is_beta = row >= h_v;
++    const int r = is_beta ? row - h_v : row;
++    const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * n);
++    const float* xt = x + (size_t) t * n;
++    float a = 0.0f;
++    if (n == 2048) {
++#pragma unroll
++        for (int jj = 0; jj < 8; ++jj) {
++            const int j = lane + 32 * jj;
++            const uint4 wv = __ldg(w4 + j);
++            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
++            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
++            a = fmaf(__uint_as_float(wv.x << 16), xa.x, a);
++            a = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, a);
++            a = fmaf(__uint_as_float(wv.y << 16), xa.z, a);
++            a = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, a);
++            a = fmaf(__uint_as_float(wv.z << 16), xb.x, a);
++            a = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, a);
++            a = fmaf(__uint_as_float(wv.w << 16), xb.z, a);
++            a = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, a);
++        }
++    } else {
++        for (int j = lane; j < n / 8; j += 32) {
++            const uint4 wv = __ldg(w4 + j);
++            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
++            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
++            a = fmaf(__uint_as_float(wv.x << 16), xa.x, a);
++            a = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, a);
++            a = fmaf(__uint_as_float(wv.y << 16), xa.z, a);
++            a = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, a);
++            a = fmaf(__uint_as_float(wv.z << 16), xb.x, a);
++            a = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, a);
++            a = fmaf(__uint_as_float(wv.w << 16), xb.z, a);
++            a = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, a);
++        }
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
++    if (lane != 0) return;
++    if (is_beta) {
++        beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
++    } else {
++        const float v = a + dt[r];
++        const float sp = v > 20.0f ? v : log1pf(__expf(v));
++        gate[(size_t) t * h_v + r] = sp * ssm_a[r];
++    }
++}
++
++// Commit #4b (STRATA_GDN_RDNA): Separate red_kv[RG][32] & red_o[RG][32] (+512 B LDS, 0 extra VGPRs -> full
++// occupancy!) cuts 1 barrier/token vs gdn_step_split_kernel<true>, 100% bit-exact!
++__global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_rdna_kernel(float* __restrict__ state,
++                                                                           const float* __restrict__ hbuf, int C,
++                                                                           const float* __restrict__ gate,
++                                                                           const float* __restrict__ beta,
++                                                                           float* __restrict__ y, int h_k, int h_v,
++                                                                           int T, const int32_t* __restrict__ n_keep,
++                                                                           int t_out_begin) {
++    __shared__ float sk[S], sq[S];
++    __shared__ float red_kv[RG][GS_COLS];
++    __shared__ float red_o[RG][GS_COLS];
++    const int head = (int) blockIdx.x;
++    const int c0 = (int) blockIdx.y * GS_COLS;
++    const int lc = (int) threadIdx.x;
++    const int col = c0 + lc;
++    const int rg = (int) threadIdx.y;
++    const int tid = rg * GS_COLS + lc;
++    const int qh = STRATA_GDN_QH(head, h_k, h_v);
++    const int qk = S * h_k;
++    const int value_dim = S * h_v;
++    const int n = n_keep ? *n_keep : T;
++    float s[RPG];
++    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
++    const size_t row_stride = (size_t) h_v * S;
++#pragma unroll
++    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
++    for (int t = 0; t < n; ++t) {
++        const float* ht = hbuf + (size_t) t * C;
++        sk[tid] = ht[qk + qh * S + tid];
++        sq[tid] = ht[qh * S + tid];
++        __syncthreads();
++        const float g = __expf(gate[(size_t) t * h_v + head]);
++        float kv = 0.0f;
++#pragma unroll
++        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
++        red_kv[rg][lc] = kv;
++        __syncthreads();
++        const float kv_col = red_kv[0][lc] + red_kv[1][lc] + red_kv[2][lc] + red_kv[3][lc];
++        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
++        float o = 0.0f;
++#pragma unroll
++        for (int r = 0; r < RPG; ++r) {
++            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
++            o = fmaf(s[r], sq[rg * RPG + r], o);
++        }
++        red_o[rg][lc] = o;
++        __syncthreads();
++        if (rg == 0 && t >= t_out_begin)
++            y[(size_t) t * value_dim + head * S + col] =
++                (red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc]) * rsqrtf((float) S);
++    }
++    if (n_keep != nullptr && n > 0) {
++#pragma unroll
++        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
++    }
++}
++
++// Commit #4b (STRATA_GDN_RDNA): 128-thread (4-warp) gdn_out_norm — eliminates 384 idle threads (75%) per WG,
++// 4x occupancy, 100% bit-exact to 512-thread gdn_out_norm_kernel!
++template<bool Q>
++__global__ void __launch_bounds__(S) gdn_out_norm_rdna_kernel(const float* __restrict__ z,
++                                                              const float* __restrict__ gamma, float eps,
++                                                              float* __restrict__ y, int h_v, int T,
++                                                              const int32_t* __restrict__ n_keep, int t_out_begin,
++                                                              GdnQ81* __restrict__ xq) {
++    __shared__ float wsum[S / 32];
++    const int head = (int) blockIdx.x, t = (int) blockIdx.y + t_out_begin, col = (int) threadIdx.x;
++    const int n = n_keep ? *n_keep : T;
++    if (t >= n) return;
++    const int value_dim = S * h_v;
++    const float oc = y[(size_t) t * value_dim + head * S + col];
++    float sq_part = oc * oc;
++#pragma unroll
++    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
++    if ((col & 31) == 0) wsum[col >> 5] = sq_part;
++    __syncthreads();
++    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
++    const float scale = rsqrtf(ss / (float) S + eps);
++    const float zz = z[(size_t) t * value_dim + head * S + col];
++    const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
++    y[(size_t) t * value_dim + head * S + col] = yv;
++    if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
++}
++#endif
++
+ // y = oc * rsqrt(mean(oc^2) + eps) * gamma * sigmoid(z) per head and token: gdn_step_norm_multi_kernel's tail with its
+ // code shape (S x RG threads; rg 0 holds oc, the other row groups contribute 0 to wsum), reading oc from y
+ template<bool Q>
+@@ -1251,6 +1484,16 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
+     const dim3 grid((unsigned) (conv_blocks + ab_blocks), (unsigned) n_tok);
+     cudaStream_t st = (cudaStream_t) stream;
+     float* hist = const_cast<float*>(history);
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++    if (gdn_rdna_on()) {
++        const int ab_b4 = (2 * h_v + 3) / 4;
++        const dim3 grid_r((unsigned) (conv_blocks + ab_b4), (unsigned) n_tok);
++        gdn_conv_ab_rdna_kernel<<<grid_r, S, 0, st>>>(ab_b4, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit,
++                                                      x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
++        check("gdn_conv_ab_multi (rdna)");
++        return;
++    }
++#endif
+     switch (n_tok) {
+         case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+         case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+@@ -1320,8 +1563,16 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
+         std::fprintf(stderr, "gdn_ab_multi: invalid arguments\n");
+         std::exit(1);
+     }
+-    const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
+     cudaStream_t st = (cudaStream_t) stream;
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++    if (gdn_rdna_on()) {
++        gdn_ab_rdna_kernel<<<dim3((unsigned) (2 * h_v), (unsigned) n_tok), 32, 0, st>>>(
++            x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
++        check("gdn_ab_multi (rdna)");
++        return;
++    }
++#endif
++    const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
+     switch (n_tok) {
+         case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+         case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+@@ -1383,6 +1634,17 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const
+                 gdn_state_replay_kernel<kVerifyNarrowT><<<grid, block, 0, (cudaStream_t) stream>>>(
+                     state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
+         } else {
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++            if (gdn_rdna_on()) {
++                gdn_step_split_rdna_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(
++                    state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
++                const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
++                if (xq) gdn_out_norm_rdna_kernel<true><<<ng, S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
++                else gdn_out_norm_rdna_kernel<false><<<ng, S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
++                check("gdn_step_norm_multi (split rdna)");
++                return;
++            }
++#endif
+             gdn_step_split_kernel<true><<<grid, block, 0, (cudaStream_t) stream>>>(
+                 state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+             const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));

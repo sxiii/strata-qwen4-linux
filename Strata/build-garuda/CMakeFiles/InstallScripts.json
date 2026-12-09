@@ -1,0 +1,12 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/sn/ai-models/qwen4-35b-a3b-amd-9700-xtx-recipe/Strata/build-garuda/cmake_install.cmake",
+		"/home/sn/ai-models/qwen4-35b-a3b-amd-9700-xtx-recipe/Strata/build-garuda/ggml/cmake_install.cmake",
+		"/home/sn/ai-models/qwen4-35b-a3b-amd-9700-xtx-recipe/Strata/build-garuda/ggml/src/cmake_install.cmake",
+		"/home/sn/ai-models/qwen4-35b-a3b-amd-9700-xtx-recipe/Strata/build-garuda/ggml/src/ggml-cpu/cmake_install.cmake",
+		"/home/sn/ai-models/qwen4-35b-a3b-amd-9700-xtx-recipe/Strata/build-garuda/src/inkling2/cmake_install.cmake",
+		"/home/sn/ai-models/qwen4-35b-a3b-amd-9700-xtx-recipe/Strata/build-garuda/src/inkling2/hip/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

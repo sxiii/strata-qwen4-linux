@@ -1,0 +1,830 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 01:12:48 +0100
+Subject: [PATCH 09/20] feat(spec): MIT JSON-escape copy-spec + LookConf + DeferMtpGuard in serve & CLI
+
+- Port MIT-licensed JSON-escape copy matcher (JsonCopyDrafter) and adaptive
+  lookup confidence controller (LookConf) from llamAmpere v0.8.1 (56cec26e)
+  with full verbatim MIT notice (Copyright (c) 2023-2026 The ggml authors)
+  in THIRD_PARTY_MIT_LLAMAMPERE.md and json_copy_drafter.hpp.
+- Token-ID Qwen4 (n_vocab==248320) strictly disjoint 40-pair escape table +
+  271 '\n\n' -> [1639, 1639] expansion; copies raw_hist_ verbatim for
+  q >= gen_start_ and applies raw_to_esc() only for prompt tokens when in
+  active_esc_string() or hint_draft0 is an escape token.
+- Add explicit out_capacity bound in merge_copy_proposal(), single-winner
+  arbitration, and RAII DeferMtpGuard (saving mtp.max_drafts(), gated on
+  !mtp.prob() && min_p > 0.0 && lookconf.ewma() >= 0.55, capping fallback
+  rounds to T<=2, logging used/rounds) wired in both --serve and CLI.
+- Runtime toggles: STRATA_JSON_COPY=0/1, STRATA_LOOKCONF=0/1,
+  STRATA_DEFER_MTP=0/1, STRATA_DEFER_MTP_MIN_K (default 4).
+- Verified via standalone CPU unit test (test_json_copy_v2: all assertions
+  passed with -Wall -Wextra).
+---
+ THIRD_PARTY_MIT_LLAMAMPERE.md                 |  33 ++
+ engine/include/strata/core/mtp.hpp            |   1 +
+ .../include/strata/spec/json_copy_drafter.hpp | 386 ++++++++++++++++++
+ engine/src/program/generate.cpp               | 179 +++++++-
+ 4 files changed, 577 insertions(+), 22 deletions(-)
+ create mode 100644 THIRD_PARTY_MIT_LLAMAMPERE.md
+ create mode 100644 engine/include/strata/spec/json_copy_drafter.hpp
+
+diff --git a/THIRD_PARTY_MIT_LLAMAMPERE.md b/THIRD_PARTY_MIT_LLAMAMPERE.md
+new file mode 100644
+index 0000000..e60ec34
+--- /dev/null
++++ b/THIRD_PARTY_MIT_LLAMAMPERE.md
+@@ -0,0 +1,33 @@
++# Third-Party Notices — MIT Components Ported for Patch 5a
++
++## llamAmpere (`speculative-copy-json.h`, `speculative-lookconf.h`)
++- **Upstream Repository:** https://github.com/JakeATX/llamAmpere (derived from llama.cpp)
++- **Reference Release / Commit:** `v0.8.1`, commit `56cec26e`
++- **License:** MIT License
++- **Files Derived/Ported:**
++  - `engine/include/strata/spec/json_copy_drafter.hpp` (token-ID JSON-escape copy-speculation matcher & adaptive lookup confidence controller `LookConf`)
++
++```text
++MIT License
++
++Copyright (c) 2023-2026 The ggml authors
++Copyright (c) 2026 llamAmpere contributors
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++```
+diff --git a/engine/include/strata/core/mtp.hpp b/engine/include/strata/core/mtp.hpp
+index 0a6b0aa..add42c5 100644
+--- a/engine/include/strata/core/mtp.hpp
++++ b/engine/include/strata/core/mtp.hpp
+@@ -65,6 +65,7 @@ public:
+     }
+     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
+     void set_max_drafts(int k) { max_drafts_ = k; }
++    int max_drafts() const { return max_drafts_; }
+     /// --mtp-hnorm stream (opt-in; before the first draft or prefill): pre_fc_norm_hidden normalizes each
+     /// hyper-connection stream on its own, as llama.cpp's qwen4exp MTP graph does, instead of one RMS over all four.
+     void set_hnorm_per_stream(bool on) { hnorm_stream_ = on; }
+diff --git a/engine/include/strata/spec/json_copy_drafter.hpp b/engine/include/strata/spec/json_copy_drafter.hpp
+new file mode 100644
+index 0000000..27d9570
+--- /dev/null
++++ b/engine/include/strata/spec/json_copy_drafter.hpp
+@@ -0,0 +1,386 @@
++// Copyright (c) 2023-2026 The ggml authors
++// Copyright (c) 2026 llamAmpere & Strata Iter4 contributors
++// Ported from llamAmpere (https://github.com/JakeATX/llamAmpere, v0.8.1, commit 56cec26e):
++//   common/speculative-copy-json.h & common/speculative-lookconf.h
++// SPDX-License-Identifier: MIT
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++//
++// include/strata/spec/json_copy_drafter.hpp - Token-ID JSON-escape-aware copy drafter,
++// adaptive lookup confidence depth controller (LookConf), and defer_mtp runtime toggles.
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <vector>
++
++namespace strata::spec {
++
++inline bool json_copy_enabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_JSON_COPY");
++        return v == nullptr || v[0] != '0';
++    }();
++    return on;
++}
++
++inline bool lookconf_enabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_LOOKCONF");
++        return v == nullptr || v[0] != '0';
++    }();
++    return on;
++}
++
++inline bool defer_mtp_enabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_DEFER_MTP");
++        return v == nullptr || v[0] != '0';
++    }();
++    return on;
++}
++
++inline int defer_mtp_min_k() {
++    static const int v = [] {
++        const char* e = std::getenv("STRATA_DEFER_MTP_MIN_K");
++        const int x = e ? std::atoi(e) : 4;
++        return std::max(2, std::min(x, 15));
++    }();
++    return v;
++}
++
++// Qwen4 (n_vocab == 248320) strictly disjoint 1-to-1 (raw_tid <-> json_escaped_tid) token pairs
++// extracted directly from Qwen4 vocab.json (40 disjoint pairs) + multi-token newline expansion (271 '\n\n' -> [1639, 1639]).
++struct JsonEscapePair {
++    int32_t raw_id;
++    int32_t esc_id;
++};
++
++inline constexpr JsonEscapePair kQwen4JsonEscapePairs[] = {
++    {1, 2037},      // '"' -> '\"'
++    {59, 3312},     // '\' -> '\\'
++    {197, 4795},    // '\t' -> '\t'
++    {198, 1639},    // '\n' -> '\n'
++    {328, 7018},    // ' "' -> ' \"'
++    {420, 3934},    // '="' -> '=\"'
++    {437, 34821},   // '("' -> '(\"'
++    {487, 15738},   // '",' -> '\",'
++    {731, 11075},   // '">' -> '\">'
++    {763, 11356},   // '":' -> '\":'
++    {871, 60592},   // '")' -> '\")'
++    {1088, 24193},  // ' \' -> ' \\'
++    {1149, 83866},  // '."' -> '.\"'
++    {1288, 50562},  // ',"' -> ',\"'
++    {1293, 72547},  // '"]' -> '\"]'
++    {1933, 39159},  // '"></' -> '\"></'
++    {2129, 33193},  // '","' -> '\",\"'
++    {2879, 72481},  // ':"' -> ':\"'
++    {2988, 33533},  // '"><' -> '\"><'
++    {3147, 22754},  // '":"' -> '\":\"'
++    {4498, 65624},  // '="#' -> '=\"#'
++    {4586, 91285},  // '\/' -> '\\/'
++    {4754, 62070},  // '{"' -> '{\"'
++    {5031, 27168},  // " '\\" -> " '\\\\"
++    {5036, 63277},  // ' "$' -> ' \"$ '
++    {5730, 94800},  // '="/' -> '=\"/'
++    {5775, 31261},  // ' "%' -> ' \"%'
++    {6905, 81924},  // ' \'"' -> ' \'\"'
++    {6964, 23072},  // ':\' -> ':\\'
++    {9571, 45304},  // '}"' -> '}\"'
++    {10702, 52278}, // "('\\" -> "('\\\\"
++    {10713, 82585}, // '}\\' -> '}\\\\'
++    {11997, 89955}, // ';">' -> ';\">'
++    {13470, 75123}, // ' "{' -> ' \"{'
++    {17424, 83920}, // ']\\' -> ']\\\\'
++    {18261, 64889}, // '\.' -> '\\.'
++    {19612, 54228}, // '="$' -> '=\"$'
++    {21624, 89533}, // '":{"' -> '\":{\"'
++    {34053, 72980}, // '="%' -> '=\"%'
++    {56392, 89897}, // " '\\'" -> " '\\\\'"
++};
++inline constexpr int32_t kQwen4RawDoubleNl = 271;   // '\n\n' -> [1639, 1639]
++inline constexpr int32_t kQwen4EscNl = 1639;        // '\n'
++inline constexpr int32_t kQwen4RawNl = 198;         // '\n'
++
++class JsonCopyDrafter {
++public:
++    static constexpr int WAYS = 4;
++
++    explicit JsonCopyDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 135168,
++                             int64_t vocab_size = 248320)
++        : min_match_(std::max(3, min_match)),
++          max_match_(std::max(min_match, max_match)),
++          active_(vocab_size == 248320) {
++        size_t cap = 1;
++        while (cap < capacity_tokens * 2) cap <<= 1;
++        table_.assign(cap, Slot{});
++        mask_ = cap - 1;
++        norm_hist_.reserve(capacity_tokens);
++        raw_hist_.reserve(capacity_tokens);
++    }
++
++    void reset() {
++        norm_hist_.clear();
++        raw_hist_.clear();
++        std::fill(table_.begin(), table_.end(), Slot{});
++        last_match_ = 0;
++        gen_start_ = 0;
++        esc_seen_recent_ = 0;
++    }
++
++    void mark_prompt_end() {
++        gen_start_ = raw_hist_.size();
++        esc_seen_recent_ = 0;
++    }
++
++    void append(const int32_t* tokens, size_t n) {
++        if (!active_) return;
++        for (size_t i = 0; i < n; ++i) {
++            const int32_t raw = tokens[i];
++            const int32_t norm = esc_to_raw(raw);
++            if (raw_hist_.size() >= gen_start_) {
++                if (raw != norm) {
++                    esc_seen_recent_ = 64;
++                } else if (raw == 1 || raw == 487 || raw == 1293 || raw == 9571) {
++                    // Unescaped closing quote ('"', '",', '"]', '}"'): exited JSON string value.
++                    esc_seen_recent_ = 0;
++                } else if (esc_seen_recent_ > 0) {
++                    --esc_seen_recent_;
++                }
++            }
++            // Expand '\n\n' (271) in normalized stream into two '\n' (198, 198) so multi-line JSON '\n\n' matches!
++            if (raw == kQwen4RawDoubleNl) {
++                push_one(kQwen4RawNl, kQwen4RawNl);
++                push_one(kQwen4RawNl, kQwen4RawNl);
++            } else {
++                push_one(raw, norm);
++            }
++        }
++    }
++
++    void append(int32_t token) { append(&token, 1); }
++
++    bool active_esc_string() const { return active_ && esc_seen_recent_ > 0; }
++
++    // True when we are likely inside a JSON document where escapes (\n, \", \\, \t) may occur.
++    bool in_json_escape_context() const {
++        if (!active_ || raw_hist_.size() <= gen_start_) return false;
++        if (esc_seen_recent_ > 0) return true;
++        // Scan last 96 generated tokens for JSON key-value delimiters (`":` 763, `{"` 4754, `:"` 2879, `":"` 3147)
++        const size_t lo = raw_hist_.size() > gen_start_ + 96 ? raw_hist_.size() - 96 : gen_start_;
++        for (size_t i = raw_hist_.size(); i > lo; --i) {
++            const int32_t t = raw_hist_[i - 1];
++            if (t == 763 || t == 4754 || t == 2879 || t == 3147 || t == 1639 || t == 2037) return true;
++        }
++        return false;
++    }
++
++    // Propose up to `max_k` JSON-escaped continuation tokens from the normalized-history trigram index.
++    // Copies `raw_hist_[q]` verbatim for `q >= gen_start_` (earlier generated JSON is already properly escaped),
++    // and applies `raw_to_esc()` only for `q < gen_start_` (prompt text) when inside an active escaped JSON string
++    // or when `hint_draft0` is itself a JSON escape token.
++    int propose(int max_k, int32_t* out, bool* translated_any = nullptr, int32_t hint_draft0 = -1) {
++        last_match_ = 0;
++        if (translated_any) *translated_any = false;
++        if (!active_ || !in_json_escape_context()) return 0;
++        const size_t n = norm_hist_.size();
++        if (n < 4 || max_k <= 0) return 0;
++        const size_t cur = n - 1;
++        const Slot* s = find_slot(key_at(cur), false);
++        if (s == nullptr) return 0;
++        size_t best_end = 0;
++        int best_len = 0;
++        for (int w = 0; w < s->n; ++w) {
++            const size_t p = s->pos[w];
++            if (p >= cur) continue;
++            int len = 0;
++            while (len < max_match_ && len <= (int) p && norm_hist_[p - len] == norm_hist_[cur - len]) ++len;
++            if (len > best_len || (len == best_len && best_len > 0 && p < gen_start_ && best_end >= gen_start_)) {
++                best_len = len;
++                best_end = p;
++            }
++        }
++        if (best_len < min_match_) return 0;
++        last_match_ = best_len;
++        const bool allow_prompt_esc = active_esc_string() ||
++                                      (hint_draft0 >= 0 && esc_to_raw(hint_draft0) != hint_draft0);
++        int k = 0;
++        bool any_esc = false;
++        for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) {
++            if (q >= gen_start_) {
++                out[k++] = raw_hist_[q];
++            } else {
++                const int32_t nt = norm_hist_[q];
++                const int32_t et = allow_prompt_esc ? raw_to_esc(nt) : raw_hist_[q];
++                if (et != nt) any_esc = true;
++                out[k++] = et;
++            }
++        }
++        if (translated_any) *translated_any = any_esc;
++        return k;
++    }
++
++    int last_match() const { return last_match_; }
++
++    static int32_t esc_to_raw(int32_t tok) {
++        for (const auto& p : kQwen4JsonEscapePairs) {
++            if (p.esc_id == tok) return p.raw_id;
++        }
++        return tok;
++    }
++
++    static int32_t raw_to_esc(int32_t tok) {
++        for (const auto& p : kQwen4JsonEscapePairs) {
++            if (p.raw_id == tok) return p.esc_id;
++        }
++        return tok;
++    }
++
++private:
++    struct Slot {
++        uint64_t key = 0;
++        uint32_t pos[WAYS] = {};
++        uint8_t n = 0;
++    };
++
++    static uint64_t mix(uint64_t x) {
++        x ^= x >> 33;
++        x *= 0xff51afd7ed558ccdull;
++        x ^= x >> 33;
++        x *= 0xc4ceb9fe1a85ec53ull;
++        return x ^ (x >> 33);
++    }
++
++    uint64_t key_at(size_t end) const {
++        const uint64_t a = (uint32_t) norm_hist_[end - 2];
++        const uint64_t b = (uint32_t) norm_hist_[end - 1];
++        const uint64_t c = (uint32_t) norm_hist_[end];
++        return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;
++    }
++
++    Slot* find_slot(uint64_t key, bool insert) {
++        for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
++            Slot& s = table_[i];
++            if (s.key == key) return &s;
++            if (s.key == 0) {
++                if (!insert) return nullptr;
++                s.key = key;
++                return &s;
++            }
++        }
++        return nullptr;
++    }
++
++    void push_one(int32_t raw, int32_t norm) {
++        raw_hist_.push_back(raw);
++        norm_hist_.push_back(norm);
++        const size_t end = norm_hist_.size() - 1;
++        if (end < 2) return;
++        Slot* s = find_slot(key_at(end), true);
++        if (s == nullptr) return;
++        for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
++        s->pos[0] = (uint32_t) end;
++        if (s->n < WAYS) ++s->n;
++    }
++
++    int min_match_, max_match_;
++    bool active_ = false;
++    std::vector<int32_t> norm_hist_;
++    std::vector<int32_t> raw_hist_;
++    std::vector<Slot> table_;
++    size_t mask_ = 0;
++    int last_match_ = 0;
++    size_t gen_start_ = 0;
++    int esc_seen_recent_ = 0;
++};
++
++// Adaptive lookup confidence depth controller (MIT port of llamAmpere common/speculative-lookconf.h):
++// Widens lookup cap toward wide_cap (e.g. 12..16) ONLY on strong copy matches & high EWMA acceptance,
++// clamping back to <= 8 on weak matches to avoid paying T=12..16 MoE fan-out / 2-slice HC penalty on misses.
++class LookConf {
++public:
++    void reset() {
++        ewma_accept_ = 0.72;
++        streak_ = 0;
++    }
++
++    int max_drafts_for(int base_draft_cap, int wide_draft_cap, int match_len) const {
++        if (!lookconf_enabled() || wide_draft_cap <= base_draft_cap) return wide_draft_cap;
++        const int clamp_cap = std::min(base_draft_cap, 7);   // T <= 8 on weak matches
++        if (match_len >= 6 && (ewma_accept_ >= 0.55 || streak_ >= 2)) return wide_draft_cap;
++        if (match_len >= 4 && ewma_accept_ >= 0.68) return std::min(wide_draft_cap, clamp_cap + 2);
++        return clamp_cap;
++    }
++
++    void observe(int proposed, int accepted) {
++        if (proposed <= 0) return;
++        const double rate = (double) std::max(0, std::min(accepted, proposed)) / (double) proposed;
++        ewma_accept_ = 0.75 * ewma_accept_ + 0.25 * rate;
++        if (accepted >= proposed && proposed >= 4) ++streak_;
++        else if (rate < 0.5) streak_ = 0;
++    }
++
++    double ewma() const { return ewma_accept_; }
++
++private:
++    double ewma_accept_ = 0.72;
++    int streak_ = 0;
++};
++
++struct CopySpecStats {
++    int64_t jcopy_windows = 0, jcopy_drafts = 0, jcopy_ok = 0;
++    int64_t defer_mtp_rounds = 0, defer_mtp_used = 0;
++    void reset() { jcopy_windows = jcopy_drafts = jcopy_ok = defer_mtp_rounds = defer_mtp_used = 0; }
++};
++
++// Arbitrate between raw SuffixDrafter proposal (rbuf, rk, rm) and JsonCopyDrafter proposal
++// (jbuf, jk, jm, any_esc), then apply LookConf depth cap and explicit `out_capacity` memory bound.
++// Writes winning tokens into `out` and returns winning draft count (0 if none).
++inline int merge_copy_proposal(const int32_t* rbuf, int rk, int rm,
++                               const int32_t* jbuf, int jk, int jm, bool any_esc,
++                               bool active_esc_str,
++                               bool check_draft0, int32_t draft0,
++                               int base_draft_cap, int wide_draft_cap,
++                               const LookConf& lookconf,
++                               int out_capacity,
++                               int32_t* out, int& out_match, bool& out_from_jcopy) {
++    const bool r_ok = rk > 0 && (!check_draft0 || rbuf[0] == draft0);
++    const bool j_ok = jk > 0 && (!check_draft0 || jbuf[0] == draft0);
++    // Prefer JsonCopyDrafter ONLY when:
++    //  (1) Raw suffix failed (missed or disagreed with draft0) while jcopy succeeded (covers post-escape & at-escape!), OR
++    //  (2) jcopy achieved a strictly longer match across an earlier escape boundary, OR
++    //  (3) jcopy translated an upcoming escape inside an actively escaped JSON string (not between JSON keys!).
++    const bool use_jcopy = j_ok && (
++        !r_ok ||
++        jm > rm ||
++        (any_esc && active_esc_str && jm >= rm)
++    );
++    const int32_t* src = use_jcopy ? jbuf : rbuf;
++    int k = use_jcopy ? jk : rk;
++    int m = use_jcopy ? jm : rm;
++    out_from_jcopy = use_jcopy;
++    out_match = m;
++    if (k <= 0 || out_capacity <= 0) return 0;
++    const int cap = lookconf.max_drafts_for(base_draft_cap, wide_draft_cap, m);
++    k = std::min(k, std::min(cap, out_capacity));
++    for (int i = 0; i < k; ++i) out[i] = src[i];
++    return k;
++}
++
++}  // namespace strata::spec
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index bfd2335..8de5030 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -153,6 +153,7 @@
+ #include "strata/spec/window_rule.hpp"
+ #include "strata/spec/draft_source.hpp"
+ #include "strata/spec/suffix_drafter.hpp"
++#include "strata/spec/json_copy_drafter.hpp"
+ #include "strata/spec/spec_start.hpp"
+ #include "strata/program/bdone_drafts.hpp"
+ #include "strata/program/batch_groups.hpp"
+@@ -3641,6 +3642,24 @@ private:
+     int configured_;
+ };
+ 
++// defer_mtp (MIT port of llamAmpere's copy-spec draft deferral): when a strong copy-spec match is
++// already ready for the next round, cap MTP to 1 draft step (keeping KV catch-up + drafts[0] valid
++// while skipping extra MTP step graphs, ~1.5 ms saved per copy round) and restore on scope exit.
++class DeferMtpGuard {
++public:
++    DeferMtpGuard(strata::core::MtpDrafter& mtp, bool active)
++        : mtp_(mtp), active_(active), saved_(mtp.max_drafts()) {
++        if (active_) mtp_.set_max_drafts(1);
++    }
++    ~DeferMtpGuard() { if (active_) mtp_.set_max_drafts(saved_); }
++    DeferMtpGuard(const DeferMtpGuard&) = delete;
++    DeferMtpGuard& operator=(const DeferMtpGuard&) = delete;
++private:
++    strata::core::MtpDrafter& mtp_;
++    bool active_;
++    int saved_;
++};
++
+ // Prepare one gated window from the last successful producer result. Context room
+ // is fixed before consulting D; the producer was already capped before drawing.
+ // No max_new/output-cap shortening: the ordinary emission loop owns that limit.
+@@ -16953,6 +16972,9 @@ int main(int argc, char** argv) {
+         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
+         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
+         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
++        strata::spec::JsonCopyDrafter jcopy(std::max(3, o.suffix_draft), 32, (size_t) o.max_context + 4096, g.n_vocab);
++        strata::spec::LookConf lookconf;
++        strata::spec::CopySpecStats cstats;
+         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
+         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
+         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
+@@ -22363,12 +22385,17 @@ int main(int argc, char** argv) {
+             std::array<int32_t, 8> tr_d{};
+             std::array<int32_t, 16> tr_s{};
+             int tr_k = 0, tr_match = 0;
+-            std::vector<int32_t> sbuf((size_t) S, 0);
++            std::vector<int32_t> sbuf((size_t) S, 0), rbuf((size_t) S, 0), jbuf((size_t) S, 0);
+             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
+             if (sfx_on) {
+                 sfx.reset();
+-                for (int64_t t : ids) sfx.append((int32_t) t);
++                jcopy.reset();
++                for (int64_t t : ids) { sfx.append((int32_t) t); jcopy.append((int32_t) t); }
++                jcopy.mark_prompt_end();
+             }
++            lookconf.reset();
++            cstats.reset();
++            bool prev_mtp_deferred = false;
+             if (o.lookup_chain > 0) {
+                 extra_sources_reset();
+                 for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
+@@ -23376,6 +23403,7 @@ int main(int argc, char** argv) {
+                 policy.set_context(p);
+                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
+                 bool from_sfx = false;
++                bool from_jcopy = false;
+                 int sfx_pad = 0;      // a learning stretch's lookup window longer than the proposal: the filler rows (DraftPolicy::Pick::pad)
+                 int sfx_match = 0;
+                 bool dfr_lookup = false;
+@@ -23421,8 +23449,20 @@ int main(int argc, char** argv) {
+                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
+                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
+                     if (o.suffix_draft > 0 && !first_window) {
+-                        const int k = sfx.propose(S_look - 1, sbuf.data());
+-                        sfx_match = sfx.last_match();
++                        const bool probabilistic = use_mtp && !req_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
++                        const int rk = sfx.propose(S_look - 1, rbuf.data());
++                        const int rm = sfx.last_match();
++                        int jk = 0, jm = 0;
++                        bool jesc = false;
++                        if (strata::spec::json_copy_enabled()) {
++                            jk = jcopy.propose(S_look - 1, jbuf.data(), &jesc, (!probabilistic && draft_on) ? drafts[0] : -1);
++                            jm = jcopy.last_match();
++                        }
++                        bool cand_from_jcopy = false;
++                        const int k = strata::spec::merge_copy_proposal(
++                            rbuf.data(), rk, rm, jbuf.data(), jk, jm, jesc, jcopy.active_esc_string(),
++                            !probabilistic && draft_on, drafts[0], S_mtp - 1, S_look - 1, lookconf,
++                            (int) sbuf.size(), sbuf.data(), sfx_match, cand_from_jcopy);
+                         if (df2_trace != nullptr) {
+                             tr_k = std::min(k, 16);
+                             tr_match = sfx_match;
+@@ -23430,14 +23470,13 @@ int main(int argc, char** argv) {
+                         }
+                         // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
+                         // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
+-                        const bool probabilistic = use_mtp && !req_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
+                         if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
+                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
+                             const strata::spec::DraftPolicy::Pick pk = probabilistic
+                                 ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match, dc_learning ? S_look - 1 : 0);
+                             if (pk.lookup && !trace_nopick && pk.t - 1 <= (int) sbuf.size()) {
+-                                T = pk.t; from_sfx = true;
++                                T = pk.t; from_sfx = true; from_jcopy = cand_from_jcopy;
+                                 if (pk.pad > 0) {
+                                     sfx_pad = pk.pad;
+                                     for (int i = k; i < k + pk.pad; ++i) sbuf[(size_t) i] = sbuf[(size_t) k - 1];
+@@ -23473,6 +23512,11 @@ int main(int argc, char** argv) {
+                         T = t;
+                     }
+                 }
++                if (prev_mtp_deferred) {
++                    if (from_sfx) ++cstats.defer_mtp_used;
++                    else T = std::min(T, 2);   // never verify zeroed/stale drafts[1..] on fallback
++                    prev_mtp_deferred = false;
++                }
+                 std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), 8), dwin_s.begin());
+                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
+                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
+@@ -23756,7 +23800,11 @@ int main(int argc, char** argv) {
+                                                        outv.data(), [&](int32_t y) {
+                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                     }) - 1;
+-                if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
++                if (from_sfx) {
++                    ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a;
++                    if (from_jcopy) { ++cstats.jcopy_windows; cstats.jcopy_drafts += T - 1; cstats.jcopy_ok += a; }
++                    if (sfx_pad == 0) lookconf.observe(T - 1, a);
++                }
+                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
+                 if (!from_sfx && !first_window)
+                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
+@@ -23825,7 +23873,7 @@ int main(int argc, char** argv) {
+                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
+                     strata::core::progress_beat();
+                     ++produced_n;
+-                    if (sfx_on) sfx.append(outv[(size_t) i]);
++                    if (sfx_on) { sfx.append(outv[(size_t) i]); jcopy.append(outv[(size_t) i]); }
+                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                 }
+@@ -23847,7 +23895,35 @@ int main(int argc, char** argv) {
+                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                 }
+ #endif
++                const bool defer_mtp_active = use_mtp && !req_df2 && !mtp.prob() && !gated_proposal && !merged && !eos &&
++                                              produced_n < cap_now() && o.suffix_draft > 0 && S_mtp > 2 &&
++                                              req_spec_min_p > 0.0 && lookconf.ewma() >= 0.55 &&
++                                              strata::spec::defer_mtp_enabled();
++                bool defer_mtp_hit = false;
++                if (defer_mtp_active) {
++                    const int rk = sfx.propose(S_look - 1, rbuf.data());
++                    const int rm = sfx.last_match();
++                    int jk = 0, jm = 0;
++                    bool jesc = false;
++                    if (strata::spec::json_copy_enabled()) {
++                        jk = jcopy.propose(S_look - 1, jbuf.data(), &jesc, -1);
++                        jm = jcopy.last_match();
++                    }
++                    int win_m = 0;
++                    bool win_jc = false;
++                    const int win_k = strata::spec::merge_copy_proposal(
++                        rbuf.data(), rk, rm, jbuf.data(), jk, jm, jesc, jcopy.active_esc_string(),
++                        false, 0, S_mtp - 1, S_look - 1, lookconf,
++                        (int) sbuf.size(), sbuf.data(), win_m, win_jc);
++                    const int min_k = strata::spec::defer_mtp_min_k();
++                    if (win_k >= min_k && win_m >= min_k) {
++                        defer_mtp_hit = true;
++                        ++cstats.defer_mtp_rounds;
++                    }
++                }
++                prev_mtp_deferred = defer_mtp_hit;
+                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
++                const DeferMtpGuard defer_guard(mtp, defer_mtp_hit);
+                 const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
+                                      (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                                                                nullptr, gated_proposal ? &generation : nullptr));
+@@ -24629,9 +24705,12 @@ int main(int argc, char** argv) {
+                              (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
+                              over ? " - OVERFLOW (too few resident cells)" : "");
+             }
+-            if (sfx_windows > 0)
+-                std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
+-                             (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
++            if (sfx_windows > 0 || cstats.defer_mtp_rounds > 0)
++                std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted "
++                                     "(json-copy %lld win %lld/%lld, defer-mtp %lld/%lld used/rounds, lookconf ewma %.2f)\n",
++                             (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts,
++                             (long long) cstats.jcopy_windows, (long long) cstats.jcopy_ok, (long long) cstats.jcopy_drafts,
++                             (long long) cstats.defer_mtp_used, (long long) cstats.defer_mtp_rounds, lookconf.ewma());
+             if (o.lookup_chain > 0)
+                 std::fprintf(stderr, "strata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
+                              (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);
+@@ -25597,6 +25676,9 @@ int main(int argc, char** argv) {
+         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
+         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
+         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
++        strata::spec::JsonCopyDrafter jcopy(std::max(3, o.suffix_draft), 32, (size_t) o.max_context + 4096, g.n_vocab);
++        strata::spec::LookConf lookconf;
++        strata::spec::CopySpecStats cstats;
+         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
+         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
+         strata::spec::DraftPolicy::ChainState chain_st;
+@@ -25624,15 +25706,16 @@ int main(int argc, char** argv) {
+                 return k;
+             });
+         policy.set_sizes(lookup_size_mask(o));
+-        std::vector<int32_t> sbuf((size_t) o.spec, 0);
++        std::vector<int32_t> sbuf((size_t) o.spec, 0), rbuf((size_t) o.spec, 0), jbuf((size_t) o.spec, 0);
+         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
+         int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
+         std::vector<int32_t> cbuf((size_t) o.spec, 0), ctail;
+         strata::spec::PromptLookupSource lookup_src(sfx);
+         const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
+         if (sfx_on) {
+-            for (int64_t t : o.tokens) sfx.append((int32_t) t);
+-            for (int64_t t : produced) sfx.append((int32_t) t);
++            for (int64_t t : o.tokens) { sfx.append((int32_t) t); jcopy.append((int32_t) t); }
++            jcopy.mark_prompt_end();
++            for (int64_t t : produced) { sfx.append((int32_t) t); jcopy.append((int32_t) t); }
+         }
+         if (o.lookup_chain > 0) {
+             extra_sources_reset();
+@@ -25720,6 +25803,7 @@ int main(int argc, char** argv) {
+                                   nullptr, gated_proposal ? &generation : nullptr);
+         };
+         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
++        bool prev_mtp_deferred = false;
+         while ((int64_t) produced.size() < max_new) {
+             const Clock::time_point t0 = Clock::now();
+             bool dfr_lookup = false;
+@@ -25746,6 +25830,7 @@ int main(int argc, char** argv) {
+             int T = S_mtp;
+             policy.set_context(p);
+             bool from_sfx = false;
++            bool from_jcopy = false;
+             int sfx_match = 0;
+             if (gated_proposal) {
+                 source_policy.apply_costs(p);   // held round times whose draws are all committed now
+@@ -25774,15 +25859,26 @@ int main(int argc, char** argv) {
+             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
+             if (!t_cycle.empty() && !first_window) T = t_cycle[(size_t) (rounds % (int64_t) t_cycle.size())];
+             if (o.suffix_draft > 0 && !first_window) {
+-                const int k = sfx.propose(o.spec - 1, sbuf.data());
+-                sfx_match = sfx.last_match();
++                const bool probabilistic = use_mtp && !spec_uses_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
++                const int rk = sfx.propose(o.spec - 1, rbuf.data());
++                const int rm = sfx.last_match();
++                int jk = 0, jm = 0;
++                bool jesc = false;
++                if (strata::spec::json_copy_enabled()) {
++                    jk = jcopy.propose(o.spec - 1, jbuf.data(), &jesc, (!probabilistic && draft_on) ? drafts[0] : -1);
++                    jm = jcopy.last_match();
++                }
++                bool cand_from_jcopy = false;
++                const int k = strata::spec::merge_copy_proposal(
++                    rbuf.data(), rk, rm, jbuf.data(), jk, jm, jesc, jcopy.active_esc_string(),
++                    !probabilistic && draft_on, drafts[0], S_mtp - 1, o.spec - 1, lookconf,
++                    (int) sbuf.size(), sbuf.data(), sfx_match, cand_from_jcopy);
+                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
+                 // lookup is taken without asking whether the MTP's first guess agrees
+-                const bool probabilistic = use_mtp && !spec_uses_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
+                 if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+                     const strata::spec::DraftPolicy::Pick pk = probabilistic
+                         ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match);
+-                    if (pk.lookup) { T = pk.t; from_sfx = true; }
++                    if (pk.lookup) { T = pk.t; from_sfx = true; from_jcopy = cand_from_jcopy; }
+                 }
+             }
+             }
+@@ -25790,6 +25886,11 @@ int main(int argc, char** argv) {
+                 sfx.propose(o.spec - 1, sbuf.data());
+                 T = dfr_T; from_sfx = true; sfx_match = dfr_match;
+             }
++            if (prev_mtp_deferred) {
++                if (from_sfx) ++cstats.defer_mtp_used;
++                else T = std::min(T, 2);   // never verify zeroed/stale drafts[1..] on fallback
++                prev_mtp_deferred = false;
++            }
+             // The window's rows sit at p .. p + T - 1, and past the context there is no cell to verify them in: near
+             // its end the window takes only the rows that fit (the admission checked the prompt and max_new, which a
+             // full window can overrun)
+@@ -25933,12 +26034,16 @@ int main(int argc, char** argv) {
+             drafts_total += T - 1;
+             drafts_ok += a;
+             ++accepted_hist[(size_t) a];
+-            if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
++            if (from_sfx) {
++                ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a;
++                if (from_jcopy) { ++cstats.jcopy_windows; cstats.jcopy_drafts += T - 1; cstats.jcopy_ok += a; }
++                lookconf.observe(T - 1, a);
++            }
+             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
+             bool eos = false;
+             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
+                 produced.push_back(outv[(size_t) i]);
+-                if (sfx_on) sfx.append(outv[(size_t) i]);
++                if (sfx_on) { sfx.append(outv[(size_t) i]); jcopy.append(outv[(size_t) i]); }
+                 if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                 if (!follow.empty()) { follow_differ += fdiff[(size_t) i]; ++follow_emitted; }
+@@ -25949,7 +26054,35 @@ int main(int argc, char** argv) {
+                 break;
+             }
+             generation = {};
++            const bool defer_mtp_active = use_mtp && !spec_uses_df2 && !mtp.prob() && !gated_proposal &&
++                                          (int64_t) produced.size() < max_new && o.suffix_draft > 0 && S_mtp > 2 &&
++                                          o.spec_min_p > 0.0 && lookconf.ewma() >= 0.55 &&
++                                          strata::spec::defer_mtp_enabled();
++            bool defer_mtp_hit = false;
++            if (defer_mtp_active) {
++                const int rk = sfx.propose(o.spec - 1, rbuf.data());
++                const int rm = sfx.last_match();
++                int jk = 0, jm = 0;
++                bool jesc = false;
++                if (strata::spec::json_copy_enabled()) {
++                    jk = jcopy.propose(o.spec - 1, jbuf.data(), &jesc, -1);
++                    jm = jcopy.last_match();
++                }
++                int win_m = 0;
++                bool win_jc = false;
++                const int win_k = strata::spec::merge_copy_proposal(
++                    rbuf.data(), rk, rm, jbuf.data(), jk, jm, jesc, jcopy.active_esc_string(),
++                    false, 0, S_mtp - 1, o.spec - 1, lookconf,
++                    (int) sbuf.size(), sbuf.data(), win_m, win_jc);
++                const int min_k = strata::spec::defer_mtp_min_k();
++                if (win_k >= min_k && win_m >= min_k) {
++                    defer_mtp_hit = true;
++                    ++cstats.defer_mtp_rounds;
++                }
++            }
++            prev_mtp_deferred = defer_mtp_hit;
+             const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
++            const DeferMtpGuard defer_guard(mtp, defer_mtp_hit);
+             const bool drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
+             if (adapt_thr.joinable()) adapt_thr.join();
+             if (!adapt_ok) return 1;
+@@ -26003,8 +26136,10 @@ int main(int argc, char** argv) {
+             std::printf("%-24s %lld windows judged against q lists (source: %s)\n", "probabilistic accept", (long long) ver.spec_windows,
+                         spec_uses_df2 ? "DFlash2" : "MTP");
+         if (o.suffix_draft > 0)
+-            std::printf("%-24s %lld windows, drafts accepted %lld of %lld\n", "suffix drafts", (long long) sfx_windows,
+-                        (long long) sfx_ok, (long long) sfx_drafts);
++            std::printf("%-24s %lld windows, drafts accepted %lld of %lld (json-copy %lld win %lld/%lld, defer-mtp %lld/%lld used/rounds, lookconf ewma %.2f)\n",
++                        "suffix drafts", (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts,
++                        (long long) cstats.jcopy_windows, (long long) cstats.jcopy_ok, (long long) cstats.jcopy_drafts,
++                        (long long) cstats.defer_mtp_used, (long long) cstats.defer_mtp_rounds, lookconf.ewma());
+         if (o.lookup_chain > 0)
+             std::printf("%-24s %lld windows, chained drafts accepted %lld of %lld\n", "lookup chain",
+                         (long long) chain_windows, (long long) chain_ok, (long long) chain_drafts);

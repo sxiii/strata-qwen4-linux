@@ -1,0 +1,46 @@
+{
+  "name": "profile_lt75_512k_tiered",
+  "description": "Full 512K (524,288 tokens) tiered solo profile on RX 7900 XTX (24 GiB) + 96 GiB DDR4 host RAM: 128K INT8 KV resident in VRAM alongside 10,240/10,240 resident experts + 384K KV streamed from system RAM.",
+  "env": {
+    "STRATA_HIPBLASLT_TUNING": "$RECIPE_DIR/tuning/gfx1100-hipblaslt-100500-qwen4-2048-75row.txt"
+  },
+  "cli_args": [
+    "serve",
+    "--pack", "$MODEL_DIR/pack-iq3xxs-trunk40",
+    "--native", "$MODEL_DIR/qwen4-35b-a3b-iq3xxs-trunk40.gguf",
+    "--native-dense-gguf", "$MODEL_DIR/qwen4-35b-a3b-iq3xxs-trunk40.gguf",
+    "--ple-gguf", "$MODEL_DIR/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+    "--expert-profile", "$MODEL_DIR/expert-profile-40x256.bin",
+    "--expert-cache", "10240",
+    "--max-context", "524288",
+    "--kv", "int8",
+    "--kv-resident", "131072",
+    "--vram-reserve-mib", "1024",
+    "--ple-io", "direct",
+    "--prefill", "8192",
+    "--mtp", "q4_0-dvocab",
+    "--mtp-draft-vocab", "$STRATA_DIR/data/draft_vocab_latin.bin",
+    "--spec", "7",
+    "--spec-min-p", "0.35",
+    "--lookup-chain", "4",
+    "--host", "127.0.0.1",
+    "--port", "8080"
+  ],
+  "expected_vram_free_mib": {
+    "startup": 1799,
+    "min_during_506k_run": 1884
+  },
+  "measured_reference": {
+    "host_memory_type": "96 GiB DDR4",
+    "prompt_tokens_384k": 404688,
+    "prefill_384k_tok_s": 2571.9,
+    "decode_384k_tok_s": 129.8,
+    "prompt_tokens_512k": 505998,
+    "prefill_512k_tok_s": 2417.4,
+    "ttft_512k_s": 209.31,
+    "decode_512k_tok_s": 127.4,
+    "peak_host_ram_used_gib": 68.15,
+    "expert_evictions": 0,
+    "tdrs": 0
+  }
+}

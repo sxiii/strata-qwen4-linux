@@ -1,0 +1,26 @@
+{
+  "exe": "/home/sn/ai-models/qwen4-35b-a3b-amd-9700-xtx-recipe/Strata/build-garuda/strata",
+  "cwd": "/home/sn/ai-models/qwen4-35b-a3b-amd-9700-xtx-recipe/Strata",
+  "tokenizer": "/home/sn/ai-models/qwen4/pack-iq3xxs-trunk40/tokenizer",
+  "model_name": "Qwen4-35B-A3B-UD-IQ3_XXS",
+  "log": "/tmp/strata-qwen4.log",
+  "backend": "hip",
+  "arch": "qwen4exp",
+  "args": [
+    "--pack", "/home/sn/ai-models/qwen4/pack-iq3xxs-trunk40",
+    "--native", "/home/sn/ai-models/qwen4/qwen4-35b-a3b-iq3xxs-trunk40.gguf",
+    "--native-dense-gguf", "/home/sn/ai-models/qwen4/qwen4-35b-a3b-iq3xxs-trunk40.gguf",
+    "--ple-gguf", "/home/sn/ai-models/qwen4/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+    "--expert-profile", "/home/sn/ai-models/qwen4/expert-profile-40x256.bin",
+    "--expert-cache", "10240",
+    "--max-context", "24576",
+    "--kv", "int8",
+    "--vram-reserve-mib", "3072",
+    "--ple-io", "direct",
+    "--prefill", "8192",
+    "--spec", "2",
+    "--mtp", "/home/sn/ai-models/qwen4/mtp-qwen4-35b-runtime",
+    "--draft", "mtp",
+    "--suffix-draft", "0"
+  ]
+}

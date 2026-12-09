@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:26:34 +0100
+Subject: [PATCH 20/20] fix(defaults): discrete RDNA3 bare-CLI defaults (Q80_WMMA & LOOKCONF OFF, remove 4 legacy flags, promote 12 bit-exact wins)
+---
+ engine/include/strata/core/gfx11_extra.hpp    | 19 ++++++++---
+ .../include/strata/spec/json_copy_drafter.hpp |  2 +-
+ engine/src/core/gfx11_extra_test.cpp          | 34 +++++++++++++++++--
+ engine/src/kernels/cuda/rdna_mmvq.cu          | 20 ++++++-----
+ 4 files changed, 59 insertions(+), 16 deletions(-)
+
+diff --git a/engine/include/strata/core/gfx11_extra.hpp b/engine/include/strata/core/gfx11_extra.hpp
+index 0e55c67..2ca0b0c 100644
+--- a/engine/include/strata/core/gfx11_extra.hpp
++++ b/engine/include/strata/core/gfx11_extra.hpp
+@@ -52,17 +52,26 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
+         {"STRATA_CVEC_FUSE", "1"},
+         {"STRATA_PF_PAD", "1"},
+         {"STRATA_TOPK_REG_MIN_BLOCKS", "4096"},
+-        // Decode (bitwise-exact)
+-        {"STRATA_Q8_PACKED", "1"},
+-        {"STRATA_Q6_PACKED", "1"},
++        {"STRATA_PF_EXPERT_BATCH", "1"},
++        {"STRATA_PF_EXPERT_BATCH_MAX_ROWS", "64"},
++        // Decode & memory layout (bitwise-exact; Q8_PACKED, Q6_PACKED, EXPDEC, GDN_SPLIT removed for discrete RDNA3)
++        {"STRATA_HIP_SLAB_ARENA", "1"},
++        {"STRATA_DF_PLE", "1"},
++        {"STRATA_VERIFY_QDEDUP", "1"},
++        {"STRATA_OUT_QUANT_FUSE", "1"},
++        {"STRATA_VERIFY_ZERO_DOORBELL_SYNC", "1"},
++        {"STRATA_GDN_QKVZ_FUSE", "1"},
++        {"STRATA_NORM_ROPE", "1"},
++        {"STRATA_QSA_PAIR_FUSE", "1"},
++        {"STRATA_HC_Q8_RDNA", "2"},
++        {"STRATA_JSON_COPY", "1"},
++        {"STRATA_DEFER_MTP", "1"},
+         {"STRATA_MMVF_ROWS", "1"},
+         {"STRATA_ATTN_MERGE_V2", "1"},
+         {"STRATA_EXPERT_V2", "1"},
+         {"STRATA_EXPERT_V2K", "1"},
+-        {"STRATA_EXPDEC", "1"},
+         {"STRATA_TSUM", "1"},
+         {"STRATA_LFUSE", "1"},
+-        {"STRATA_GDN_SPLIT", "1"},
+         {"STRATA_QFUSE", "1"},
+         {"STRATA_PLE_BATCH", "1"},
+         {"STRATA_HEAD_MIX_MULTI", "1"},
+diff --git a/engine/include/strata/spec/json_copy_drafter.hpp b/engine/include/strata/spec/json_copy_drafter.hpp
+index 43e7309..7e5a434 100644
+--- a/engine/include/strata/spec/json_copy_drafter.hpp
++++ b/engine/include/strata/spec/json_copy_drafter.hpp
+@@ -43,7 +43,7 @@ inline bool json_copy_enabled() {
+ inline bool lookconf_enabled() {
+     static const bool on = [] {
+         const char* v = std::getenv("STRATA_LOOKCONF");
+-        return v == nullptr || v[0] != '0';
++        return v != nullptr && v[0] == '1';
+     }();
+     return on;
+ }
+diff --git a/engine/src/core/gfx11_extra_test.cpp b/engine/src/core/gfx11_extra_test.cpp
+index e04dd50..9cd6f8b 100644
+--- a/engine/src/core/gfx11_extra_test.cpp
++++ b/engine/src/core/gfx11_extra_test.cpp
+@@ -53,9 +53,39 @@ int main() {
+         const auto ex_lin = gfx11_discrete_exact_env(g, false, false);
+         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
+         const auto wm     = gfx11_discrete_wmma_env(g, false);
+-        CHECK(ex_lin.size() == 24);
+-        CHECK(ex_win.size() == 26);
++        CHECK(ex_lin.size() == 32);
++        CHECK(ex_win.size() == 34);
+         CHECK(wm.size() == 12);
++        // Removed / banned discrete RDNA3 defaults must stay absent
++        CHECK(!has_kv(ex_lin, "STRATA_Q8_PACKED", "1"));
++        CHECK(!has_kv(ex_lin, "STRATA_Q6_PACKED", "1"));
++        CHECK(!has_kv(ex_lin, "STRATA_EXPDEC", "1"));
++        CHECK(!has_kv(ex_lin, "STRATA_GDN_SPLIT", "1"));
++        CHECK(!has_kv(ex_lin, "STRATA_LOOKCONF", "1"));
++        // Promoted bit-exact discrete RDNA3 wins
++        CHECK(has_kv(ex_lin, "STRATA_HIP_SLAB_ARENA", "1"));
++        CHECK(has_kv(ex_lin, "STRATA_DF_PLE", "1"));
++        CHECK(has_kv(ex_lin, "STRATA_VERIFY_QDEDUP", "1"));
++        CHECK(has_kv(ex_lin, "STRATA_OUT_QUANT_FUSE", "1"));
++        CHECK(has_kv(ex_lin, "STRATA_VERIFY_ZERO_DOORBELL_SYNC", "1"));
++        CHECK(has_kv(ex_lin, "STRATA_GDN_QKVZ_FUSE", "1"));
++        CHECK(has_kv(ex_lin, "STRATA_NORM_ROPE", "1"));
++        CHECK(has_kv(ex_lin, "STRATA_QSA_PAIR_FUSE", "1"));
++        CHECK(has_kv(ex_lin, "STRATA_HC_Q8_RDNA", "2"));
++        CHECK(has_kv(ex_lin, "STRATA_JSON_COPY", "1"));
++        CHECK(has_kv(ex_lin, "STRATA_DEFER_MTP", "1"));
++        CHECK(has_kv(ex_lin, "STRATA_PF_EXPERT_BATCH", "1"));
++        CHECK(has_kv(ex_lin, "STRATA_PF_EXPERT_BATCH_MAX_ROWS", "64"));
++        // Opt-in / memory-heavy switches must stay strictly absent
++        CHECK(!has_kv(ex_lin, "STRATA_RDNA_Q6K_WMMA", "1"));
++        CHECK(!has_kv(ex_lin, "STRATA_RDNA_Q80_WMMA", "1"));
++        CHECK(!has_kv(ex_lin, "STRATA_PF_H11P_Q4KD", "1"));
++        CHECK(!has_kv(ex_lin, "STRATA_PF_W16_CACHE_MIB", "1800"));
++        CHECK(!has_kv(ex_lin, "STRATA_APPLOCAL_HIP", "1"));
++        CHECK(!has_kv(ex_lin, "STRATA_SPEC_COST", "1"));
++        CHECK(!has_kv(ex_lin, "STRATA_QSA_UNION", "1"));
++        CHECK(!has_kv(wm, "STRATA_RDNA_Q6K_WMMA", "1"));
++        CHECK(!has_kv(wm, "STRATA_RDNA_Q80_WMMA", "1"));
+         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
+         CHECK(has_kv(ex_lin, "STRATA_GDN_PP", "2"));
+         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2", "1"));
+diff --git a/engine/src/kernels/cuda/rdna_mmvq.cu b/engine/src/kernels/cuda/rdna_mmvq.cu
+index 11eb17e..ad779f3 100644
+--- a/engine/src/kernels/cuda/rdna_mmvq.cu
++++ b/engine/src/kernels/cuda/rdna_mmvq.cu
+@@ -673,7 +673,16 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
+     return true;
+ }
+ 
++static inline bool rdna_q80_wmma_enabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
++        return v != nullptr && v[0] == '1';   // STRICTLY DEFAULT OFF (matches STRATA_RDNA_Q6K_WMMA; fails KL<=0.005 & slower than Q80_WIDE16 at T=9..12)
++    }();
++    return on;
++}
++
+ void rdna_q80_wmma_init() {
++    if (!rdna_q80_wmma_enabled()) return;
+     int dev = 0;
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_wmma_part[dev] != nullptr) return;
+     float* p = nullptr;
+@@ -682,16 +691,11 @@ void rdna_q80_wmma_init() {
+ 
+ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+     if (!rdna_q6k_enabled()) return false;
+-    static const bool wmma_dec_off = [] {
+-        const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
+-        return v != nullptr && v[0] == '0';
+-    }();
+-    if (wmma_dec_off) return false;
++    if (!rdna_q80_wmma_enabled()) return false;
+     static const int min_t = [] {
+         const char* v = std::getenv("STRATA_RDNA_Q80_WMMA_MIN_T");
+-        // At ncols <= 8, coalesced 1-pass small_mmvq<Q80Block, 8> is HBM-bound and beats WMMA by ~0.5 ms
+-        // (while eliminating the +2.04 ms stock T=8 cliff). At ncols 9..16, small_mmvq does 2 weight passes
+-        // so the fixed 96-CU split-K WMMA kernel wins with a single weight pass.
++        // Strictly opt-in (STRATA_RDNA_Q80_WMMA=1). At ncols <= 8, coalesced 1-pass small_mmvq<Q80Block, 8>
++        // is HBM-bound and bit-exact; at ncols 9..16, 13b-1's bit-exact STRATA_Q80_WIDE16 is default.
+         const int x = v ? std::atoi(v) : 9;
+         return (x >= 4 && x <= 16) ? x : 9;
+     }();

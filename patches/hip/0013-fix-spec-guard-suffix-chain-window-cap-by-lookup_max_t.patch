@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 17:06:39 +0100
+Subject: [PATCH 13/20] fix(spec): guard suffix/chain window cap by lookup_max_t
+---
+ engine/src/program/generate.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 4fadb77..258dc5b 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -5271,7 +5271,8 @@ int main(int argc, char** argv) {
+     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
+     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
+         o.mtp_max_t = o.spec;
+-        o.spec = std::min(o.spec + 2, (int) strata::kernels::kVerifyMaxT);
++        const int suffix_cap = o.lookup_max_t > 0 ? (int) strata::kernels::kVerifyMaxT : (int) strata::kernels::kVerifyNarrowT;
++        o.spec = std::min(o.spec + 2, suffix_cap);
+     }
+     // --lookup-max-t N: lookup windows up to N tokens, the MTP's stay at --spec.  Not given: 12 where the pr-nv2 runs measured it (serve, one GPU, the 8-row
+     // build: rewrites and agent edit turns +11..14%, prose and code within noise); --lookup-max-t 0 or STRATA_LOOKUP_MAX_T=0 turns it off.  The wide
+@@ -5331,7 +5332,10 @@ int main(int argc, char** argv) {
+     if (o.lookup_chain > 0 && o.spec >= 2) {
+         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
+         const int chain_base = o.spec;
+-        o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + o.lookup_chain, 8));  // kVerifyNarrowT
++        const int chain_cap = (o.lookup_max_t > 0 && o.suffix_draft > 0)
++                                  ? (int) strata::kernels::kVerifyMaxT
++                                  : (int) strata::kernels::kVerifyNarrowT;
++        o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + o.lookup_chain, chain_cap));
+     }
+     // A speculative (solo) window holds at most kVerifyNarrowT rows: the hand-offs, the penalty history and the drafters'
+     // buffers are sized for that.  Only a plain --batch forms the wider windows of a build with kVerifyMaxT > 8.

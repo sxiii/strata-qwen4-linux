@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 17:33:26 +0100
+Subject: [PATCH 02/20] perf(hip): fix rdna_q80_wmma split-K and route T<=8 to coalesced small_mmvq
+---
+ engine/src/kernels/cuda/fused_gr.cu    |   2 +
+ engine/src/kernels/cuda/native_mmvq.cu |   2 +-
+ engine/src/kernels/cuda/rdna_mmvq.cu   | 196 +++++++++++++++++++------
+ 3 files changed, 152 insertions(+), 48 deletions(-)
+
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index ad1cc47..93ceef5 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -36,6 +36,7 @@ bool rdna_gr_enabled();
+ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
+                         unsigned long long* sb = nullptr, int si = 0);
+ void rdna_gr_init();
++void rdna_q80_wmma_init();
+ void rdna_gr_mark_bad(int dev);
+ }  // namespace strata::kernels
+ 
+@@ -4914,6 +4915,7 @@ void fused_gr_check() {
+     cudaGetDevice(&dev);
+     (void) gr_v3_default_on(dev);   // decided here, before any graph capture asks
+     rdna_gr_init();                 // HIP, STRATA_GR_FUSED=1: the fused read's barrier word, allocated outside any capture (#6730 / #6760)
++    rdna_q80_wmma_init();           // HIP, gfx11 WMMA split-K partial buffer, allocated outside any capture
+     if (dev >= 0 && dev < 64 && rdna_gr_enabled()) {   // the rdna read (STRATA_GR_RDNA / STRATA_HIP_FAST_DEC on gfx11+)
+         std::string why;
+         const int r = rdna_gr_check(dev, &why);
+diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
+index 476ffaf..8e63612 100644
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -3699,7 +3699,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
+ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
+                        int n_in, int n_out, int ncols, void* stream) {
+     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+-    if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
++    if (ncols >= 4 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+ }
+ 
+diff --git a/engine/src/kernels/cuda/rdna_mmvq.cu b/engine/src/kernels/cuda/rdna_mmvq.cu
+index 28eac7a..4239847 100644
+--- a/engine/src/kernels/cuda/rdna_mmvq.cu
++++ b/engine/src/kernels/cuda/rdna_mmvq.cu
+@@ -32,6 +32,7 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
+ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
+                    const void* w2, float* y2, int n_out2);
+ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
++void rdna_q80_wmma_init();
+ 
+ #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+ namespace {
+@@ -275,80 +276,127 @@ void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_
+ using v4i = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+ using v8i = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+ 
+-// 1 block = 4 waves (128 threads), 64 output rows (16 per wave) x up to 16 token columns.
+-// Each K step processes one 32-element Q8_0/Q8_1 block via two 16x16x16 INT8 WMMA ops, scaling per-block in FP32.
++// Per-device deterministic split-K partial buffer (4 MiB = 1M floats, allocated outside graph capture by rdna_q80_wmma_init).
++constexpr size_t kWmmaPartFloats = 1024u * 1024u;
++float* g_wmma_part[64] = {};
++
++struct __attribute__((aligned(2))) U32x4A2 {
++    int v[4];
++};
++
++// 1 block = 4 waves (128 threads), 64 output rows (16 per wave) x up to 16 token columns, with 96-CU split-K over K-blocks.
++// Stages BK=4 Q8_1 blocks (128 elements) per barrier, splits Q8_0 weight loads across wave halves (0 redundant HBM loads,
++// 1-cycle permlanex16 swap), and emits deterministic split-K partials when SPLIT_K is true.
++template <bool SPLIT_K>
+ __global__ void __launch_bounds__(128) rdna_q80_wmma_t8_kernel(const Q80* __restrict__ w, const Q81* __restrict__ x,
+-                                                               float* __restrict__ y, int n_in, int n_out, int ncols) {
++                                                               float* __restrict__ out, int n_in, int n_out, int ncols,
++                                                               int split_k) {
+ #if STRATA_RDNA_WMMA_I8
++    constexpr int BK = 4;
+     const int tid = threadIdx.x;
+     const int wv = tid >> 5;
+     const int lane = tid & 31;
+     const int r16 = lane & 15;
+     const int half = lane >> 4;
+     const int row0 = (blockIdx.x * 4 + wv) * 16;
++    const int row = row0 + r16;
+     const int nb = n_in / 32;
++    const int sk = SPLIT_K ? (int) blockIdx.y : 0;
++    const int blk_start = SPLIT_K ? (sk * nb) / split_k : 0;
++    const int blk_end = SPLIT_K ? ((sk + 1) * nb) / split_k : nb;
+ 
+-    __shared__ int s_x[16][8];      // [col 0..15][8 int32 = 32 int8]
+-    __shared__ float s_xd[16];      // [col 0..15] q8_1 scale
++    __shared__ int s_x[BK][16][8];      // [bi 0..3][col 0..15][8 int32 = 32 int8] = 2048 B
++    __shared__ float s_xd[BK][16];      // [bi 0..3][col 0..15] q8_1 scale = 256 B
++
++    const int sc = tid >> 3;            // 0..15
++    const int si = tid & 7;             // 0..7
++    if (sc >= ncols) {
++#pragma unroll
++        for (int bi = 0; bi < BK; ++bi) {
++            s_x[bi][sc][si] = 0;
++            if (si == 0) s_xd[bi][sc] = 0.0f;
++        }
++    }
+ 
+     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+ 
+-    for (int blk = 0; blk < nb; ++blk) {
+-        // Cooperatively stage ncols x 32 int8 activations + scales into LDS (128 threads = 16 cols x 8 int32)
+-        const int sc = tid >> 3;
+-        const int si = tid & 7;
++    for (int b0 = blk_start; b0 < blk_end; b0 += BK) {
++        const int bcnt = (b0 + BK <= blk_end) ? BK : (blk_end - b0);
+         if (sc < ncols) {
+-            const Q81* xb = x + (size_t) sc * nb + blk;
+-            s_x[sc][si] = reinterpret_cast<const int*>(xb->qs)[si];
+-            if (si == 0) s_xd[sc] = __low2float(xb->ds);
+-        } else {
+-            s_x[sc][si] = 0;
+-            if (si == 0) s_xd[sc] = 0.0f;
++            const Q81* xbase = x + (size_t) sc * nb + b0;
++#pragma unroll
++            for (int bi = 0; bi < BK; ++bi) {
++                if (bi < bcnt) {
++                    const Q81* xb = xbase + bi;
++                    s_x[bi][sc][si] = reinterpret_cast<const int*>(xb->qs)[si];
++                    if (si == 0) s_xd[bi][sc] = __low2float(xb->ds);
++                }
++            }
+         }
+         __syncthreads();
+ 
+-        // Load 16 rows x 32 int8 weights for this wave: lane (half, r16) loads row (row0 + r16)
+-        const int row = row0 + r16;
+-        v4i a0 = {0, 0, 0, 0}, a1 = {0, 0, 0, 0};
+-        float wd = 0.0f;
+-        if (row < n_out) {
+-            const Q80* wb = w + (size_t) row * nb + blk;
+-            wd = __half2float(wb->d);
+-            const auto* q16 = reinterpret_cast<const uint16_t*>(wb->qs);
+-            auto ld32 = [&](int idx) -> int {
+-                return (int) q16[2 * idx] | ((int) q16[2 * idx + 1] << 16);
+-            };
+-            a0[0] = ld32(0); a0[1] = ld32(1); a0[2] = ld32(2); a0[3] = ld32(3);
+-            a1[0] = ld32(4); a1[1] = ld32(5); a1[2] = ld32(6); a1[3] = ld32(7);
+-        }
+-        v4i b0 = {s_x[r16][0], s_x[r16][1], s_x[r16][2], s_x[r16][3]};
+-        v4i b1 = {s_x[r16][4], s_x[r16][5], s_x[r16][6], s_x[r16][7]};
+-        v8i ci = {0, 0, 0, 0, 0, 0, 0, 0};
+-        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, ci, false);
+-        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, ci, false);
+-        // Output layout on Wave32 WMMA: lane (half, col=r16) holds rows (2*k + half) for k=0..7 at column r16!
+-        // Fetch wd for row (row0 + 2*k + half) via lane shuffle from lane (2*k + half)
+-        const float xd = s_xd[r16];
+ #pragma unroll
+-        for (int k = 0; k < 8; ++k) {
+-            const float wdk = __shfl_sync(0xffffffffu, wd, 2 * k + half);
+-            acc[k] = fmaf(wdk * xd, (float) ci[k], acc[k]);
++        for (int bi = 0; bi < BK; ++bi) {
++            if (bi >= bcnt) break;
++            const int blk = b0 + bi;
++            // Half-split weight loads: half=0 (lanes 0..15) loads d + qs[0..15]; half=1 (lanes 16..31) loads qs[16..31].
++            // Eliminates 2x redundant weight HBM traffic and replaces 16 uint16 loads with one 16-byte aligned(2) load.
++            float wd = 0.0f;
++            U32x4A2 mine = {{0, 0, 0, 0}};
++            if (row < n_out) {
++                const Q80* wb = w + (size_t) row * nb + blk;
++                if (half == 0) wd = __half2float(wb->d);
++                mine = *reinterpret_cast<const U32x4A2*>(wb->qs + half * 16);
++            }
++            v4i a0, a1;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const int other = __builtin_amdgcn_permlanex16(0, mine.v[i], 0x76543210, 0xfedcba98, false, false);
++                a0[i] = half ? other : mine.v[i];
++                a1[i] = half ? mine.v[i] : other;
++            }
++            const v4i b0v = {s_x[bi][r16][0], s_x[bi][r16][1], s_x[bi][r16][2], s_x[bi][r16][3]};
++            const v4i b1v = {s_x[bi][r16][4], s_x[bi][r16][5], s_x[bi][r16][6], s_x[bi][r16][7]};
++            v8i ci = {0, 0, 0, 0, 0, 0, 0, 0};
++            ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0v, ci, false);
++            ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1v, ci, false);
++            const float xd = s_xd[bi][r16];
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                // 2*k + half is always in [0..15] (half==0 lanes), which hold wd for rows (row0 + 0..15).
++                const float wdk = __shfl_sync(0xffffffffu, wd, 2 * k + half);
++                acc[k] = fmaf(wdk * xd, (float) ci[k], acc[k]);
++            }
+         }
+-        __syncthreads();
++        if (b0 + BK < blk_end) __syncthreads();
+     }
+ 
+     if (r16 < ncols) {
++        const size_t base = SPLIT_K ? ((size_t) sk * ncols + r16) * (size_t) n_out : (size_t) r16 * (size_t) n_out;
+ #pragma unroll
+         for (int k = 0; k < 8; ++k) {
+             const int out_row = row0 + 2 * k + half;
+-            if (out_row < n_out) y[(size_t) r16 * n_out + out_row] = acc[k];
++            if (out_row < n_out) out[base + out_row] = acc[k];
+         }
+     }
+ #else
+-    (void) w; (void) x; (void) y; (void) n_in; (void) n_out; (void) ncols;
++    (void) w; (void) x; (void) out; (void) n_in; (void) n_out; (void) ncols; (void) split_k;
+ #endif
+ }
+ 
++__global__ void __launch_bounds__(256) rdna_q80_wmma_reduce_kernel(const float* __restrict__ part,
++                                                                   float* __restrict__ y,
++                                                                   int n_out, int ncols, int split_k) {
++    const int row = (int) blockIdx.x * 256 + (int) threadIdx.x;
++    const int col = (int) blockIdx.y;
++    if (row >= n_out || col >= ncols) return;
++    const size_t stride = (size_t) ncols * (size_t) n_out;
++    const float* p = part + (size_t) col * (size_t) n_out + row;
++    float s = 0.0f;
++    for (int sk = 0; sk < split_k; ++sk) s += p[(size_t) sk * stride];
++    y[(size_t) col * (size_t) n_out + row] = s;
++}
++
+ bool arch_is_rdna3_or_4() {
+     static int ok[64] = {};
+     int dev = 0;
+@@ -464,6 +512,13 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
+     return true;
+ }
+ 
++void rdna_q80_wmma_init() {
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_wmma_part[dev] != nullptr) return;
++    float* p = nullptr;
++    if (cudaMalloc((void**) &p, kWmmaPartFloats * sizeof(float)) == cudaSuccess) g_wmma_part[dev] = p;
++}
++
+ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+     if (!rdna_q6k_enabled()) return false;
+     static const bool wmma_dec_off = [] {
+@@ -471,13 +526,59 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
+         return v != nullptr && v[0] == '0';
+     }();
+     if (wmma_dec_off) return false;
+-    if (ncols < 8 || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
++    static const int min_t = [] {
++        const char* v = std::getenv("STRATA_RDNA_Q80_WMMA_MIN_T");
++        // At ncols <= 8, coalesced 1-pass small_mmvq<Q80Block, 8> is HBM-bound and beats WMMA by ~0.5 ms
++        // (while eliminating the +2.04 ms stock T=8 cliff). At ncols 9..16, small_mmvq does 2 weight passes
++        // so the fixed 96-CU split-K WMMA kernel wins with a single weight pass.
++        const int x = v ? std::atoi(v) : 9;
++        return (x >= 4 && x <= 16) ? x : 9;
++    }();
++    static const int target_wgs = [] {
++        const char* v = std::getenv("STRATA_RDNA_Q80_WMMA_TARGET");
++        const int x = v ? std::atoi(v) : 192;
++        return (x >= 64 && x <= 512) ? x : 192;
++    }();
++    if (ncols < min_t || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
+     if (!arch_is_gfx11_wmma()) {
++        if (ncols < 8) return false;
+         return strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream);
+     }
+-    const unsigned blocks = (unsigned) ((n_out + 63) / 64);
+-    rdna_q80_wmma_t8_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(
+-        static_cast<const Q80*>(w), static_cast<const Q81*>(xq), y, n_in, n_out, ncols);
++    const int nb = n_in / 32;
++    const int row_blocks = (n_out + 63) / 64;
++    int dev = 0;
++    float* part = nullptr;
++    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
++        part = g_wmma_part[dev];
++        if (part == nullptr) {
++            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++            if (cudaStreamIsCapturing((cudaStream_t) stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
++                rdna_q80_wmma_init();
++                part = g_wmma_part[dev];
++            }
++        }
++    }
++    int split_k = 1;
++    if (part != nullptr && row_blocks < target_wgs && nb >= 8) {
++        const int want = (target_wgs + row_blocks - 1) / row_blocks;
++        const int max_by_k = nb / 4;
++        const int max_by_buf = (int) (kWmmaPartFloats / ((size_t) ncols * (size_t) n_out));
++        int sk = want;
++        if (sk > 16) sk = 16;
++        if (sk > max_by_k) sk = max_by_k;
++        if (sk > max_by_buf) sk = max_by_buf;
++        if (sk >= 2) split_k = sk;
++    }
++    cudaStream_t s = (cudaStream_t) stream;
++    if (split_k > 1) {
++        rdna_q80_wmma_t8_kernel<true><<<dim3((unsigned) row_blocks, (unsigned) split_k), 128, 0, s>>>(
++            static_cast<const Q80*>(w), static_cast<const Q81*>(xq), part, n_in, n_out, ncols, split_k);
++        rdna_q80_wmma_reduce_kernel<<<dim3((unsigned) ((n_out + 255) / 256), (unsigned) ncols), 256, 0, s>>>(
++            part, y, n_out, ncols, split_k);
++    } else {
++        rdna_q80_wmma_t8_kernel<false><<<(unsigned) row_blocks, 128, 0, s>>>(
++            static_cast<const Q80*>(w), static_cast<const Q81*>(xq), y, n_in, n_out, ncols, 1);
++    }
+     return true;
+ }
+ 
+@@ -489,6 +590,7 @@ bool rdna_q6k_mmvq2(const void*, const void*, float*, int, int, int, void*, cons
+ bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
+ bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
+ bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
++void rdna_q80_wmma_init() {}
+ 
+ #endif
+ 

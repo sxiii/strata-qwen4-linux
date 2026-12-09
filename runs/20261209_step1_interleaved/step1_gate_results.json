@@ -1,0 +1,434 @@
+{
+  "step1_exe_sha256": "036ebe5a997568ac4f66bbe5476101c170db945990c96beadd77aff4e4ae6699",
+  "ref_d20_exe_sha256": "538b8e06faebbe43c7cb5aa64f7067f5ee450d2b7b6c7172ec3e8686af89fe3f",
+  "spills": {
+    "obj": "$BUILD_DIR/CMakeFiles/strata_kernels.dir/src/kernels/cuda/rdna_mmvq.cu.obj",
+    "embedded_elfs": 1,
+    "rc": 0,
+    "kernels_checked": 52,
+    "spilling_count": 0,
+    "spills": []
+  },
+  "bit_exact_bare_vs_ref_nolt": {
+    "ok": true,
+    "records": 20,
+    "total_floats": 36254720,
+    "bit_diff": 0,
+    "max_abs": 0.0,
+    "per_t": {
+      "1": {
+        "records": 2,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "2": {
+        "records": 2,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "3": {
+        "records": 2,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "4": {
+        "records": 2,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "5": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "6": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "7": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "8": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "9": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "10": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "11": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "12": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "13": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "14": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "15": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "16": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      }
+    }
+  },
+  "bit_exact_lt75_vs_ref_pin": {
+    "ok": true,
+    "records": 19,
+    "total_floats": 35261440,
+    "bit_diff": 0,
+    "max_abs": 0.0,
+    "per_t": {
+      "1": {
+        "records": 2,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "2": {
+        "records": 2,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "3": {
+        "records": 2,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "4": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "5": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "6": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "7": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "8": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "9": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "10": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "11": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "12": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "13": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "14": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "15": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "16": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      }
+    }
+  },
+  "bit_exact_lt75_vs_667_base": {
+    "ok": true,
+    "records": 19,
+    "total_floats": 35261440,
+    "bit_diff": 0,
+    "max_abs": 0.0,
+    "per_t": {
+      "1": {
+        "records": 2,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "2": {
+        "records": 2,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "3": {
+        "records": 2,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "4": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "5": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "6": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "7": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "8": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "9": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "10": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "11": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "12": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "13": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "14": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "15": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      },
+      "16": {
+        "records": 1,
+        "diff_floats": 0,
+        "max_abs": 0.0
+      }
+    }
+  },
+  "t_invariance_bare": {
+    "1": true,
+    "4": true,
+    "8": true,
+    "10": true,
+    "16": true
+  },
+  "serve_parity_bare_0env": {
+    "arm": "i14s1_parity_bare_0env",
+    "env": {},
+    "p18k": {
+      "sha12": "b8d55503c4dc",
+      "exact_anchor": false,
+      "needle": false,
+      "code": false,
+      "ctok": null
+    },
+    "opus": {
+      "full_p1": {
+        "sha16": "d558f158e3999185",
+        "ctok": null,
+        "exact_anchor": false
+      },
+      "full_p2": {
+        "sha16": "7620f8f56a0f2b94",
+        "ctok": null,
+        "exact_anchor": false
+      }
+    },
+    "health": {
+      "has_10240_res": true,
+      "no_q8_q6_expdec": true,
+      "evictions": 0,
+      "fallbacks": 0,
+      "startup_vram_free_mib": 3822,
+      "free_vram_mib": 4056.0,
+      "ded_used_mib": 20504.0,
+      "strata_ded_mib": null,
+      "strata_shared_mib": null,
+      "junc_c": 69,
+      "lt_line": "",
+      "malloc_audits": {},
+      "slab_lines": [
+        "native dense: STRATA_HIP_SLAB_ARENA=1 packed 496 tensors into 1 slab (1612.3 / 1612.3 MiB used, 0 individual allocs)"
+      ]
+    },
+    "startup_checks": {
+      "slab_arena_on": true,
+      "no_q8_packed": true,
+      "no_q6_packed": true,
+      "no_expdec": true,
+      "no_gdn_split_default": true,
+      "resident_10240": true
+    }
+  },
+  "serve_parity_lt75_1env": {
+    "arm": "i14s1_parity_lt75_1env",
+    "env": {
+      "STRATA_HIPBLASLT_TUNING": "$RECIPE_DIR/tuning/gfx1100-hipblaslt-100500-qwen4-2048-75row.txt"
+    },
+    "p18k": {
+      "sha12": "a1b3dfaa02f6",
+      "exact_anchor": true,
+      "needle": false,
+      "code": false,
+      "ctok": null
+    },
+    "opus": {
+      "full_p1": {
+        "sha16": "804ab18c3de635f9",
+        "ctok": null,
+        "exact_anchor": false
+      },
+      "full_p2": {
+        "sha16": "3a26a12c842053f6",
+        "ctok": null,
+        "exact_anchor": false
+      }
+    },
+    "health": {
+      "has_10240_res": true,
+      "no_q8_q6_expdec": true,
+      "evictions": 0,
+      "fallbacks": 0,
+      "startup_vram_free_mib": 3746,
+      "free_vram_mib": 4064.0,
+      "ded_used_mib": 20496.0,
+      "strata_ded_mib": null,
+      "strata_shared_mib": null,
+      "junc_c": 71,
+      "lt_line": "prefill gemm: hipBLASLt tuning enabled (75 rows, gfx1100, version 100500)",
+      "malloc_audits": {},
+      "slab_lines": [
+        "native dense: STRATA_HIP_SLAB_ARENA=1 packed 496 tensors into 1 slab (1612.3 / 1612.3 MiB used, 0 individual allocs)"
+      ]
+    },
+    "startup_checks": {
+      "slab_arena_on": true,
+      "no_q8_packed": true,
+      "no_q6_packed": true,
+      "no_expdec": true,
+      "no_gdn_split_default": true,
+      "resident_10240": true
+    }
+  },
+  "post_safety": {
+    "ts": "2026-12-09T11:12:56+0100",
+    "host_memory": {
+      "phys_total_mib": 98085.3,
+      "phys_avail_mib": 36136.0,
+      "commit_total_mib": 94167.4,
+      "commit_limit_mib": 134949.3,
+      "commit_peak_mib": 128785.1,
+      "commit_headroom_mib": 40781.9
+    },
+    "gpu_adl": {
+      "adl_dedicated_used_mib": 2929.0,
+      "adl_vram_total_mib": 24560.0,
+      "util_pct": 7,
+      "power_w": 76.0,
+      "temp_c": 43.0,
+      "gfx_clk_mhz": 137,
+      "mem_clk_mhz": 2487,
+      "temp_edge_c": 43,
+      "temp_vram_c": 72,
+      "temp_junction_c": 66,
+      "activity_gfx_pct": 7,
+      "activity_mem_pct": 0,
+      "board_power_w": 78
+    },
+    "wddm": {
+      "tdr_events": [],
+      "adapters": [
+        {
+          "shared_mib": 587.8,
+          "name": "luid_0x00000000_0x000107BF_phys_0",
+          "dedicated_mib": 0,
+          "committed_mib": 690.6
+        },
+        {
+          "shared_mib": 0,
+          "name": "luid_0x00000000_0x00010794_phys_0",
+          "dedicated_mib": 0,
+          "committed_mib": 1.3
+        },
+        {
+          "shared_mib": 402.1,
+          "name": "luid_0x00000000_0x0000E103_phys_0",
+          "dedicated_mib": 2929.3,
+          "committed_mib": 5582.4
+        }
+      ],
+      "process": []
+    }
+  }
+}

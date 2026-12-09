@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Build outputs & binaries (never commit weights or compiled artifacts)
+build/
+build-*/
+*.exe
+*.dll
+*.so
+*.pyd
+*.obj
+*.o
+*.lib
+*.pdb
+*.hsaco
+
+# Model weights, packs, and local scratch
+*.gguf
+*.safetensors
+*.df2p
+*.bin
+models/
+packed/
+logs/
+tmp/
+.env
+.env.*

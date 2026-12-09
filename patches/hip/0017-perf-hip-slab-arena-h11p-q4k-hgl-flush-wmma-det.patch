@@ -1,0 +1,1546 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 04:31:39 +0100
+Subject: [PATCH 17/20] perf(hip): HIP slab arena, H11P Q4_K down, HGL flush, Q8_0 WMMA determinism, opt-in app-local CLR hook
+---
+ engine/cmake/strata_gpu_engine.cmake          |   9 +-
+ engine/include/strata/core/dflash2.hpp        |   1 +
+ .../include/strata/core/host_graph_launch.hpp |   8 +
+ engine/include/strata/core/native_dense.hpp   |   1 +
+ .../include/strata/hip_compat/cuda_runtime.h  |  19 +-
+ engine/include/strata/kernels/native_mmvq.hpp |   3 +
+ engine/src/core/device.cu                     | 100 +++++
+ engine/src/core/dflash2.cpp                   |  79 +++-
+ engine/src/core/graph.cpp                     |   6 +
+ engine/src/core/native_dense.cpp              | 225 +++++++++-
+ engine/src/core/session.cpp                   |  10 +
+ engine/src/core/verify.cpp                    |   1 +
+ engine/src/hy4flash/run/hy4_graph.hip.h       |   5 +
+ engine/src/kernels/cuda/native_mmvq.cu        |  10 +
+ engine/src/kernels/cuda/rdna_mmvq.cu          |   4 +-
+ engine/src/prefill/moe_fused_iq.cu            |  34 +-
+ engine/src/program/applocal_hip_hook.cpp      |  46 ++
+ engine/src/program/generate.cpp               |  63 +++
+ engine/tests/cuda/iter11a_parity_test.cpp     | 422 ++++++++++++++++++
+ 19 files changed, 993 insertions(+), 53 deletions(-)
+ create mode 100644 engine/src/program/applocal_hip_hook.cpp
+ create mode 100644 engine/tests/cuda/iter11a_parity_test.cpp
+
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index cce8af6..f5081d6 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -557,10 +557,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+   if(WIN32 AND STRATA_ENABLE_HIP)
+     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
+-    # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the
+-    # C++ runtime sit beside the exe (tools/hip/package_windows.py) and stay normal imports.
++    # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.
++    # Iter 11a: delay-load amdhip64_7.dll as well so STRATA_APPLOCAL_HIP=1 can load <exe_dir>\amdhip64_7.dll cleanly with zero System32/registry edits.
++    target_sources(strata PRIVATE src/program/applocal_hip_hook.cpp)
+     target_link_libraries(strata PRIVATE delayimp)
+-    target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
++    target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:amdhip64_7.dll" "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
+   endif()
+ 
+   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
+@@ -709,6 +710,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     # the prompt attention on a recorded selection (STRATA_QSA_DUMP), for A/B of kernel variants (STRATA_QSA_UNION=1)
+     add_executable(hip_pa_bench tests/cuda/pa_bench.cpp)
+     target_link_libraries(hip_pa_bench PRIVATE strata_kernels strata_hip_runtime)
++    add_executable(iter11a_parity_test tests/cuda/iter11a_parity_test.cpp)
++    target_link_libraries(iter11a_parity_test PRIVATE strata_prefill strata_hip_runtime)
+     add_executable(hip_prompt_attn_wmma src/kernels/qsa_prompt_attn_parity.cpp)
+     target_link_libraries(hip_prompt_attn_wmma PRIVATE strata_kernels strata_hip_runtime)
+     add_test(NAME hip_prompt_attn_wmma COMMAND hip_prompt_attn_wmma 32768 2048 3)
+diff --git a/engine/include/strata/core/dflash2.hpp b/engine/include/strata/core/dflash2.hpp
+index 178b096..20399bb 100644
+--- a/engine/include/strata/core/dflash2.hpp
++++ b/engine/include/strata/core/dflash2.hpp
+@@ -186,6 +186,7 @@ private:
+     cudaStream_t cs_ = nullptr;
+     std::vector<Tensor> tensors_;
+     uint8_t* blob_ = nullptr;
++    uint8_t* alloc_slab_ = nullptr;  ///< STRATA_HIP_SLAB_ARENA=1 single slab backing alloc() buffers
+     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
+     float* landing_ = nullptr;
+     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
+diff --git a/engine/include/strata/core/host_graph_launch.hpp b/engine/include/strata/core/host_graph_launch.hpp
+index fba92a1..a088655 100644
+--- a/engine/include/strata/core/host_graph_launch.hpp
++++ b/engine/include/strata/core/host_graph_launch.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <cuda_runtime.h>
+ #include <atomic>
++#include <cstdlib>
+ #include <functional>
+ #include <thread>
+ #include <utility>
+@@ -31,6 +32,13 @@ public:
+                 for (int i = 0; i < n_graphs_ && error == cudaSuccess; ++i) {
+                     error = cudaGraphLaunch(graphs_[i], stream_);
+                 }
++                static const bool extra_flush = [] {
++                    const char* v = std::getenv("STRATA_HGL_EXTRA_FLUSH");
++                    return v != nullptr && v[0] == '1';
++                }();
++                if (extra_flush && error == cudaSuccess && n_graphs_ > 0) {
++                    (void) cudaStreamQuery(stream_);
++                }
+                 error_ = error;
+                 pending_.store(false, std::memory_order_release);
+             });
+diff --git a/engine/include/strata/core/native_dense.hpp b/engine/include/strata/core/native_dense.hpp
+index c649c20..f90f467 100644
+--- a/engine/include/strata/core/native_dense.hpp
++++ b/engine/include/strata/core/native_dense.hpp
+@@ -71,6 +71,7 @@ public:
+ 
+ private:
+     std::vector<void*> weights_;
++    std::vector<void*> owned_allocs_;        // actual cudaMalloc bases to cudaFree (1 slab when STRATA_HIP_SLAB_ARENA=1)
+     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
+     void* scratch_ = nullptr;
+     uint64_t bytes_ = 0;
+diff --git a/engine/include/strata/hip_compat/cuda_runtime.h b/engine/include/strata/hip_compat/cuda_runtime.h
+index 4d1b589..0b9746d 100644
+--- a/engine/include/strata/hip_compat/cuda_runtime.h
++++ b/engine/include/strata/hip_compat/cuda_runtime.h
+@@ -46,12 +46,17 @@
+ #define cudaEventRecord hipEventRecord
+ #define cudaEventSynchronize hipEventSynchronize
+ #define cudaEvent_t hipEvent_t
++#ifndef STRATA_HIP_AUDIT_IMPL
++#define cudaFree(ptr) (::strata::hip_compat::audit_free((ptr)))
++#define cudaFreeHost(ptr) (::strata::hip_compat::audit_free_host((ptr)))
++#else
+ #define cudaFree hipFree
+ #if HIP_VERSION_MAJOR < 7
+ #define cudaFreeHost hipHostFree
+ #else
+ #define cudaFreeHost hipFreeHost
+ #endif
++#endif
+ #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
+ #define cudaFuncAttributePreferredSharedMemoryCarveout hipFuncAttributePreferredSharedMemoryCarveout
+ #define cudaGetDevice hipGetDevice
+@@ -83,7 +88,11 @@
+ #define cudaHostRegisterReadOnly hipHostRegisterReadOnly
+ #define cudaHostUnregister hipHostUnregister
+ #define cudaLaunchHostFunc hipLaunchHostFunc
++#ifndef STRATA_HIP_AUDIT_IMPL
++#define cudaMalloc(ptr, bytes) (::strata::hip_compat::audit_malloc((void**)(ptr), (bytes)))
++#else
+ #define cudaMalloc hipMalloc
++#endif
+ #define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
+ #define cudaMallocHost(...) (::strata::hip_compat::malloc_host(__VA_ARGS__))
+ #if defined(_WIN32)
+@@ -134,6 +143,12 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
+ #define cudaSuccess hipSuccess
+ 
+ namespace strata::hip_compat {
++hipError_t audit_malloc(void** ptr, size_t bytes);
++hipError_t audit_free(void* ptr);
++hipError_t audit_host_malloc(void** ptr, size_t bytes, unsigned int flags);
++hipError_t audit_free_host(void* ptr);
++void audit_dump(const char* tag);
++
+ inline bool mapped_coherent_enabled() noexcept {
+     static const bool on = [] {
+         const char* v = std::getenv("STRATA_HIP_MAPPED_COHERENT");
+@@ -151,11 +166,11 @@ inline hipError_t host_alloc(T** pointer, size_t bytes, unsigned int flags = cud
+         flags |= hipHostMallocCoherent;
+     }
+ #endif
+-    return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, flags);
++    return audit_host_malloc(reinterpret_cast<void**>(pointer), bytes, flags);
+ }
+ template <typename T>
+ inline hipError_t malloc_host(T** pointer, size_t bytes) {
+-    return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, hipHostMallocDefault);
++    return audit_host_malloc(reinterpret_cast<void**>(pointer), bytes, hipHostMallocDefault);
+ }
+ }  // namespace strata::hip_compat
+ 
+diff --git a/engine/include/strata/kernels/native_mmvq.hpp b/engine/include/strata/kernels/native_mmvq.hpp
+index e9dd8cc..2f7bcb1 100644
+--- a/engine/include/strata/kernels/native_mmvq.hpp
++++ b/engine/include/strata/kernels/native_mmvq.hpp
+@@ -189,4 +189,7 @@ void native_mmvq_il_tune(int rows);
+ // STRATA_MMVQ_IL_PF; -1: the environment).
+ void native_mmvq_il_pf(int pf);
+ 
++// Iter 11a: pre-allocate RDNA3 Q8_0 WMMA split-K partial buffer before HIP graph capture.
++void rdna_q80_wmma_init();
++
+ } // namespace strata::kernels
+diff --git a/engine/src/core/device.cu b/engine/src/core/device.cu
+index 5c59554..cb29d2b 100644
+--- a/engine/src/core/device.cu
++++ b/engine/src/core/device.cu
+@@ -219,6 +219,106 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
+ }  // namespace strata::hip_compat
+ #endif
+ 
++#if defined(STRATA_USE_HIP)
++namespace strata::hip_compat {
++namespace {
++struct HipAllocAudit {
++    std::atomic<int64_t> live_dev{0};
++    std::atomic<int64_t> peak_dev{0};
++    std::atomic<int64_t> total_dev{0};
++    std::atomic<int64_t> live_host{0};
++    std::atomic<int64_t> peak_host{0};
++    std::atomic<int64_t> total_host{0};
++    std::atomic<uint64_t> total_dev_bytes{0};
++    std::atomic<uint64_t> total_host_bytes{0};
++};
++
++HipAllocAudit& audit_state() {
++    static HipAllocAudit s;
++    return s;
++}
++
++bool audit_enabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_HIP_MALLOC_AUDIT");
++        if (v != nullptr && v[0] == '1') {
++            std::atexit([] { audit_dump("atexit"); });
++            return true;
++        }
++        return false;
++    }();
++    return on;
++}
++
++void update_peak(std::atomic<int64_t>& peak, int64_t cur) {
++    int64_t prev = peak.load(std::memory_order_relaxed);
++    while (cur > prev && !peak.compare_exchange_weak(prev, cur, std::memory_order_relaxed)) {}
++}
++}  // namespace
++
++void audit_dump(const char* tag) {
++    if (!audit_enabled()) return;
++    const auto& s = audit_state();
++    const int64_t ld = s.live_dev.load(std::memory_order_relaxed);
++    const int64_t lh = s.live_host.load(std::memory_order_relaxed);
++    std::fprintf(stderr,
++                 "strata hip_malloc_audit[%s]: live_total=%lld (live_dev=%lld peak_dev=%lld total_dev=%lld %.1f MiB | "
++                 "live_host=%lld peak_host=%lld total_host=%lld %.1f MiB)\n",
++                 tag ? tag : "", (long long) (ld + lh),
++                 (long long) ld, (long long) s.peak_dev.load(std::memory_order_relaxed),
++                 (long long) s.total_dev.load(std::memory_order_relaxed),
++                 (double) s.total_dev_bytes.load(std::memory_order_relaxed) / 1048576.0,
++                 (long long) lh, (long long) s.peak_host.load(std::memory_order_relaxed),
++                 (long long) s.total_host.load(std::memory_order_relaxed),
++                 (double) s.total_host_bytes.load(std::memory_order_relaxed) / 1048576.0);
++}
++
++hipError_t audit_malloc(void** ptr, size_t bytes) {
++    const hipError_t e = hipMalloc(ptr, bytes);
++    if (e == hipSuccess && ptr != nullptr && *ptr != nullptr) {
++        auto& s = audit_state();
++        const int64_t cur = s.live_dev.fetch_add(1, std::memory_order_relaxed) + 1;
++        update_peak(s.peak_dev, cur);
++        s.total_dev.fetch_add(1, std::memory_order_relaxed);
++        s.total_dev_bytes.fetch_add((uint64_t) bytes, std::memory_order_relaxed);
++        (void) audit_enabled();
++    }
++    return e;
++}
++
++hipError_t audit_free(void* ptr) {
++    if (ptr != nullptr) {
++        audit_state().live_dev.fetch_sub(1, std::memory_order_relaxed);
++    }
++    return hipFree(ptr);
++}
++
++hipError_t audit_host_malloc(void** ptr, size_t bytes, unsigned int flags) {
++    const hipError_t e = hipHostMalloc(ptr, bytes, flags);
++    if (e == hipSuccess && ptr != nullptr && *ptr != nullptr) {
++        auto& s = audit_state();
++        const int64_t cur = s.live_host.fetch_add(1, std::memory_order_relaxed) + 1;
++        update_peak(s.peak_host, cur);
++        s.total_host.fetch_add(1, std::memory_order_relaxed);
++        s.total_host_bytes.fetch_add((uint64_t) bytes, std::memory_order_relaxed);
++        (void) audit_enabled();
++    }
++    return e;
++}
++
++hipError_t audit_free_host(void* ptr) {
++    if (ptr != nullptr) {
++        audit_state().live_host.fetch_sub(1, std::memory_order_relaxed);
++    }
++#if HIP_VERSION_MAJOR < 7
++    return hipHostFree(ptr);
++#else
++    return hipFreeHost(ptr);
++#endif
++}
++}  // namespace strata::hip_compat
++#endif
++
+ namespace strata::core {
+ 
+ std::string gpu_arch_problem(int ordinal) {
+diff --git a/engine/src/core/dflash2.cpp b/engine/src/core/dflash2.cpp
+index e0c292b..4ffdf8e 100644
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -50,10 +50,16 @@ Dflash2Drafter::~Dflash2Drafter() {
+     if (h_logd_) cudaFreeHost(h_logd_);
+     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
+     if (!blob_shared_) fr(blob_);
+-    fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+-    for (int l = 0; l < 8; ++l) { fr(kring_[l]); fr(vring_[l]); }
+-    fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
+-    fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
++    if (dpend_) cudaFreeHost(dpend_);
++    if (alloc_slab_) {
++        fr(alloc_slab_);
++        fr(logits_);
++    } else {
++        fr(landing_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
++        for (int l = 0; l < 8; ++l) { fr(kring_[l]); fr(vring_[l]); }
++        fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
++        fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
++    }
+     if (!dhead_shared_ && !blob_shared_) { fr(dvocab_); fr(dhead_); }
+     if (h_meta_) cudaFreeHost(h_meta_);
+     if (h_out_) cudaFreeHost(h_out_);
+@@ -308,25 +314,56 @@ bool Dflash2Drafter::make_streams(std::string& err) {
+ }
+ 
+ bool Dflash2Drafter::alloc(std::string& err) {
+-    auto dev = [&](auto** p, size_t n) {
+-        using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
+-        if (cudaMalloc((void**) p, n * sizeof(T)) != cudaSuccess) return false;
+-        vram_ += n * sizeof(T);
+-        return true;
+-    };
++    static const bool use_slab = [] {
++        const char* v = std::getenv("STRATA_HIP_SLAB_ARENA");
++        return v != nullptr && v[0] == '1';
++    }();
+     const size_t B = kRows;
+     const size_t xq_max = std::max({std::max<size_t>(taps_.size(), 1) * (size_t) N_, (size_t) I_, (size_t) NH_ * (size_t) HD_});
+     const size_t part_heads = (size_t) std::max(32, NH_);
+-    bool ok = dev(&d_meta_, 32) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) &&
+-              dev(&xqp_, xq_max * B + 4096) && dev(&xdp_, (xq_max / 32) * B + 64) &&
+-              dev(&xqc_, xq_max * B + 4096) && dev(&xdc_, (xq_max / 32) * B + 64) && dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
+-              dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
+-              dev(&xc_, B * N_) && dev(&dyn_, B * (size_t) dyn_stride_) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
+-              dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
+-              dev(&part_, (size_t) kernels::kDf2MaxChunks * B * part_heads * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
+-              dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
+-    ok = ok && dev(&landing_, (size_t) kRows * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
+-    for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
++    auto run_alloc = [&](auto&& dev_fn) -> bool {
++        bool ok = dev_fn(&d_meta_, 32) && dev_fn(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev_fn(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) &&
++                  dev_fn(&xqp_, xq_max * B + 4096) && dev_fn(&xdp_, (xq_max / 32) * B + 64) &&
++                  dev_fn(&xqc_, xq_max * B + 4096) && dev_fn(&xdc_, (xq_max / 32) * B + 64) && dev_fn(&rt_ctx_, 2 * B * 128) && dev_fn(&rope_inv_, 64) &&
++                  dev_fn(&fcy_, B * N_) && dev_fn(&hctx_, B * N_) && dev_fn(&kc_, B * NKV_ * HD_) && dev_fn(&vc_, B * NKV_ * HD_) && dev_fn(&h_, B * N_) && dev_fn(&xn_, B * N_) &&
++                  dev_fn(&xc_, B * N_) && dev_fn(&dyn_, B * (size_t) dyn_stride_) && dev_fn(&q_, B * NH_ * HD_) && dev_fn(&qn_, B * NH_ * HD_) && dev_fn(&k_, B * NKV_ * HD_) && dev_fn(&v_, B * NKV_ * HD_) &&
++                  dev_fn(&kblk_, B * NKV_ * HD_) && dev_fn(&ao_, B * NH_ * HD_) && dev_fn(&o_, B * N_) && dev_fn(&gate_, B * I_) && dev_fn(&up_, B * I_) && dev_fn(&mlp_, B * N_) &&
++                  dev_fn(&part_, (size_t) kernels::kDf2MaxChunks * B * part_heads * 130) && dev_fn(&fn_, B * N_) && dev_fn(&topval_, kDrafts * 16) && dev_fn(&toptok_, kDrafts * 16) &&
++                  dev_fn(&hsel_, kDrafts * rank_) && dev_fn(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
++        ok = ok && dev_fn(&landing_, (size_t) kRows * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
++        for (int l = 0; ok && l < L_; ++l) ok = dev_fn(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev_fn(&vring_[l], (size_t) kRing * NKV_ * HD_);
++        ok = ok && dev_fn(&tag_, (size_t) kRing);
++        return ok;
++    };
++    bool ok = false;
++    if (use_slab) {
++        size_t slab_bytes = 0;
++        auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
++        run_alloc([&](auto** p, size_t n) {
++            using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
++            slab_bytes += align256(n * sizeof(T));
++            return true;
++        });
++        void* raw = nullptr;
++        if (cudaMalloc(&raw, slab_bytes) == cudaSuccess) {
++            alloc_slab_ = static_cast<uint8_t*>(raw);
++            vram_ += slab_bytes;
++            size_t off = 0;
++            ok = run_alloc([&](auto** p, size_t n) {
++                using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
++                *p = reinterpret_cast<T*>(alloc_slab_ + off);
++                off += align256(n * sizeof(T));
++                return true;
++            });
++        }
++    } else {
++        ok = run_alloc([&](auto** p, size_t n) {
++            using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
++            if (cudaMalloc((void**) p, n * sizeof(T)) != cudaSuccess) return false;
++            vram_ += n * sizeof(T);
++            return true;
++        });
++    }
+     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
+     void* hd = nullptr;
+     void* dd = nullptr;
+@@ -340,8 +377,6 @@ bool Dflash2Drafter::alloc(std::string& err) {
+     rt_blk_ = rt_ctx_ + B * 128;
+     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
+     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
+-    if (cudaMalloc((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "dflash2: ring tags"; return false; }
+-    vram_ += (uint64_t) kRing * 8;
+     cudaMemset(tag_, 0xff, (size_t) kRing * 8);   // -1: no slot holds a context row yet
+     for (int64_t& t : slot_pos_) t = -1;
+     init_ring_log();
+diff --git a/engine/src/core/graph.cpp b/engine/src/core/graph.cpp
+index da2c503..6fd7676 100644
+--- a/engine/src/core/graph.cpp
++++ b/engine/src/core/graph.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <chrono>
+ #include <cstdio>
++#include <cstdlib>
+ 
+ namespace strata::core {
+ namespace {
+@@ -78,6 +79,11 @@ bool CapturedGraph::launch(void* stream, std::string& err) const {
+     if (e != cudaSuccess) return fail(err, "cudaGraphLaunch", e);
+     e = cudaEventRecord(done_, (cudaStream_t) stream);
+     if (e != cudaSuccess) return fail(err, "cudaEventRecord", e);
++    static const bool extra_flush = [] {
++        const char* v = std::getenv("STRATA_HGL_EXTRA_FLUSH");
++        return v != nullptr && v[0] == '1';
++    }();
++    if (extra_flush) (void) cudaStreamQuery((cudaStream_t) stream);
+     return true;
+ }
+ 
+diff --git a/engine/src/core/native_dense.cpp b/engine/src/core/native_dense.cpp
+index 2479c21..b49c184 100644
+--- a/engine/src/core/native_dense.cpp
++++ b/engine/src/core/native_dense.cpp
+@@ -209,14 +209,93 @@ bool bf16_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
+ }
+ struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
+ using DevicePtr = std::unique_ptr<void, DeviceFree>;
++
++struct MaybeOwnedPtr {
++    void* ptr = nullptr;
++    bool owned = false;
++    MaybeOwnedPtr() = default;
++    MaybeOwnedPtr(void* p, bool own) : ptr(p), owned(own) {}
++    ~MaybeOwnedPtr() { reset(); }
++    MaybeOwnedPtr(const MaybeOwnedPtr&) = delete;
++    MaybeOwnedPtr& operator=(const MaybeOwnedPtr&) = delete;
++    MaybeOwnedPtr(MaybeOwnedPtr&& o) noexcept : ptr(o.ptr), owned(o.owned) { o.ptr = nullptr; o.owned = false; }
++    MaybeOwnedPtr& operator=(MaybeOwnedPtr&& o) noexcept {
++        if (this != &o) { reset(); ptr = o.ptr; owned = o.owned; o.ptr = nullptr; o.owned = false; }
++        return *this;
++    }
++    void reset(void* p = nullptr, bool own = false) {
++        if (owned && ptr) cudaFree(ptr);
++        ptr = p; owned = own;
++    }
++    void* get() const { return ptr; }
++    explicit operator bool() const { return ptr != nullptr; }
++    void* release(bool* was_owned = nullptr) {
++        void* p = ptr;
++        if (was_owned) *was_owned = owned;
++        ptr = nullptr; owned = false;
++        return p;
++    }
++};
++
+ struct Pending {
+     WeightRef* ref;
+     int type;
+     uint64_t bytes;
+-    DevicePtr data;
+-    DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
++    MaybeOwnedPtr data;
++    MaybeOwnedPtr packed;   // STRATA_Q8_PACKED=1 copy, or null
+     bool inplace_packed = false;
+ };
++
++bool hip_slab_arena_enabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_HIP_SLAB_ARENA");
++        return v != nullptr && v[0] == '1';
++    }();
++    return on;
++}
++
++constexpr uint64_t kSlabAlign = 256;
++inline uint64_t slab_align(uint64_t n) { return (n + kSlabAlign - 1) & ~(kSlabAlign - 1); }
++
++struct SlabArena {
++    uint8_t* base = nullptr;
++    uint64_t cap = 0;
++    uint64_t off = 0;
++    size_t carved_count = 0;
++    bool active = false;
++
++    bool init(uint64_t bytes) {
++        if (bytes == 0) return true;
++        void* p = nullptr;
++        if (cudaMalloc(&p, (size_t) bytes) != cudaSuccess) return false;
++        base = static_cast<uint8_t*>(p);
++        cap = bytes;
++        off = 0;
++        active = true;
++        return true;
++    }
++
++    cudaError_t alloc(void** out, size_t bytes, bool* is_individual_owned) {
++        if (active) {
++            const uint64_t aligned = slab_align((uint64_t) bytes);
++            if (off + aligned <= cap) {
++                *out = base + off;
++                off += aligned;
++                ++carved_count;
++                *is_individual_owned = false;
++                return cudaSuccess;
++            }
++        }
++        *is_individual_owned = true;
++        return cudaMalloc(out, bytes);
++    }
++
++    void release_on_fail() {
++        if (base) { cudaFree(base); base = nullptr; }
++        cap = off = 0;
++        active = false;
++    }
++};
+ }
+ 
+ bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
+@@ -336,9 +415,10 @@ void NativeDense::release() {
+                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
+     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
+     if (scratch_) cudaFree(scratch_);
+-    for (void* p : weights_) cudaFree(p);
++    for (void* p : owned_allocs_) cudaFree(p);
+     scratch_ = nullptr;
+     weights_.clear();
++    owned_allocs_.clear();
+     packed_keys_.clear();
+     layer_bytes_.clear();
+     bytes_ = 0;
+@@ -365,10 +445,82 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
+     try {
+         std::vector<Pending> pending;
++        std::vector<void*> extra_owned;
+         std::set<std::string> seen;
+         int max_in = 0;
+         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
+         std::vector<uint64_t> per_layer;
++        SlabArena slab;
++        auto cleanup_partial = [&] {
++            for (void* p : extra_owned) cudaFree(p);
++            extra_owned.clear();
++            slab.release_on_fail();
++        };
++        if (hip_slab_arena_enabled()) {
++            // Fast header-only pass to size 1 exact 256-byte-aligned contiguous slab (0 slack, cuts ~450-525 hipMallocs -> 1)
++            uint64_t need = 0;
++            std::set<std::string> pre_seen, pre_hc_seen;
++            for (const auto& path : shards) {
++                strata::GgufFile g0(path);
++                for (const auto& t : g0.tensors()) {
++                    if (eligible(t, include_ple_key) && !outside(t.name) &&
++                        (in_range(t.name) || t.name.find("ple") != std::string::npos) &&
++                        pre_seen.insert(t.name).second) {
++                        auto f = table.table_.find(t.name);
++                        if (f != table.table_.end()) {
++                            const auto& r = f->second;
++                            if (bf16_as_q8_0(t, r)) {
++                                need += slab_align((uint64_t) r.ne0 / 32 * 34 * (uint64_t) r.ne1);
++                            } else if (strata::kernels::native_mmvq_supported(t.type) &&
++                                       !(t.name == "blk.1.ple_key.weight" && !r.quantized()) &&
++                                       r.quantized() && t.shape.size() == 2 && r.ne0 > 0 && r.ne1 > 0) {
++                                const uint64_t b = strata::kernels::native_mmvq_weight_bytes(t.type, (int) r.ne0, (int) r.ne1);
++                                need += slab_align(b);
++                                const bool do_ip = t.type == 8 && t.name != "blk.1.ple_key.weight" &&
++                                                   strata::kernels::native_q8_0_inplace_enabled() &&
++                                                   strata::kernels::native_q8_0_inplace_eligible((int) r.ne0, (int) r.ne1);
++                                if (!do_ip && t.type == 8 && t.name != "blk.1.ple_key.weight" &&
++                                    strata::kernels::native_q8_0_packed_enabled() &&
++                                    strata::kernels::native_q8_0_packed_eligible((int) r.ne0, (int) r.ne1)) {
++                                    need += slab_align(b);
++                                }
++                            }
++                        }
++                    }
++                    if (hc_q8_env()) {
++                        const bool f32_inj = hc_q8_inject_env() && t.type == 0 && t.name.ends_with("_inject.weight");
++                        if ((t.type == 8 || f32_inj) && hc_q8_name(t.name) && t.shape.size() == 2 &&
++                            !(hc_q8_stage_local() && (outside(t.name) || !in_range(t.name))) &&
++                            pre_hc_seen.insert(t.name).second) {
++                            auto f = table.table_.find(t.name);
++                            if (f != table.table_.end() && f->second.hc_q8 == nullptr && f->second.ne0 % 32 == 0) {
++                                need += slab_align((uint64_t) f->second.ne0 / 32 * 34 * (uint64_t) f->second.ne1);
++                            }
++                        }
++                    }
++                }
++            }
++            if (hc_q8_env()) {
++                uint64_t max_elems = 0;
++                for (const auto& [name, ref] : table.table_) {
++                    if (ref.hc_q8 == nullptr && !pre_hc_seen.count(name) &&
++                        name.rfind("blk.", 0) == 0 && in_range(name) && hc_q8_name(name) &&
++                        (name.ends_with("_down.weight") || name.ends_with("_up.weight")) &&
++                        !(ref.data == nullptr && ref.resident) &&
++                        ref.ne0 % 32 == 0 && ref.elements == ref.ne0 * ref.ne1) {
++                        need += slab_align((uint64_t) ref.elements / 32 * 34);
++                        if (ref.data == nullptr) max_elems = (std::max)(max_elems, (uint64_t) ref.elements);
++                    } else if (ref.data == nullptr && (ref.hc_q8 != nullptr || pre_hc_seen.count(name))) {
++                        max_elems = (std::max)(max_elems, (uint64_t) ref.elements);
++                    }
++                }
++                if (max_elems != 0) need += 4 * slab_align(max_elems * 2);
++            }
++            if (need > 0 && !slab.init(need)) {
++                std::fprintf(stderr, "native dense: STRATA_HIP_SLAB_ARENA=1 failed to alloc %.1f MiB slab; falling back to per-tensor cudaMalloc\n",
++                             (double) need / 1048576.0);
++            }
++        }
+         uint64_t split_count = 0, split_tensors = 0;
+         std::set<uint64_t> split_numbers;
+         bool have_architecture = false;
+@@ -451,18 +603,20 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
+                     const std::vector<uint8_t> q8 = q8_0_of_bf16((const uint16_t*) gguf.tensor_data(tensor), n);
+                     void* allocation = nullptr;
+-                    auto status = cudaMalloc(&allocation, q8.size());
+-                    DevicePtr data(allocation);
++                    bool own = true;
++                    auto status = slab.alloc(&allocation, q8.size(), &own);
++                    MaybeOwnedPtr data(allocation, own);
+                     if (status == cudaSuccess) status = cudaMemcpy(data.get(), q8.data(), q8.size(), cudaMemcpyHostToDevice);
+                     if (status != cudaSuccess) {
++                        cleanup_partial();
+                         err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
+                     }
+                     max_in = (std::max)(max_in, (int) ref.ne0);
+                     total += q8.size();
+-                    allocated += alloc_bytes(q8.size());
++                    allocated += slab.active ? slab_align(q8.size()) : alloc_bytes(q8.size());
+                     std::fprintf(stderr, "native dense: %s is BF16 in the file: served as Q8_0 like its siblings (#4741)\n",
+                                  tensor.name.c_str());
+-                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
++                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), MaybeOwnedPtr()});
+                     continue;
+                 }
+                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+@@ -471,6 +625,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                 if (!ref.quantized() || tensor.shape.size() != 2 ||
+                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
+                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
++                    cleanup_partial();
+                     err = "native dense: incompatible matrix " + tensor.name; return false;
+                 }
+                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
+@@ -479,8 +634,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                                         strata::kernels::native_q8_0_inplace_enabled() &&
+                                         strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
+                 void* allocation = nullptr;
+-                auto status = cudaMalloc(&allocation, bytes);
+-                DevicePtr data(allocation);
++                bool own = true;
++                auto status = slab.alloc(&allocation, bytes, &own);
++                MaybeOwnedPtr data(allocation, own);
+                 if (status == cudaSuccess) {
+                     if (do_inplace) {
+                         std::vector<uint8_t> host(bytes);
+@@ -492,11 +648,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                     }
+                 }
+                 if (status != cudaSuccess) {
++                    cleanup_partial();
+                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
+                 }
+                 max_in = (std::max)(max_in, (int) ref.ne0);
+                 total += bytes;
+-                allocated += alloc_bytes(bytes);
++                allocated += slab.active ? slab_align(bytes) : alloc_bytes(bytes);
+                 {
+                     const int64_t layer = layer_of(tensor.name);
+                     if (layer >= 0) {
+@@ -506,7 +663,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                 }
+                 // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
+                 // copy stays: the prompt path's GEMMs read it).
+-                DevicePtr packed;
++                MaybeOwnedPtr packed;
+                 if (!do_inplace && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
+                     strata::kernels::native_q8_0_packed_enabled() &&
+                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
+@@ -514,11 +671,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                     strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), host.data(), (int) ref.ne0,
+                                                            (int) ref.ne1);
+                     void* packed_allocation = nullptr;
+-                    auto packed_status = cudaMalloc(&packed_allocation, bytes);
+-                    packed.reset(packed_allocation);
++                    bool packed_own = true;
++                    auto packed_status = slab.alloc(&packed_allocation, bytes, &packed_own);
++                    packed.reset(packed_allocation, packed_own);
+                     if (packed_status == cudaSuccess)
+                         packed_status = cudaMemcpy(packed.get(), host.data(), bytes, cudaMemcpyHostToDevice);
+                     if (packed_status != cudaSuccess) {
++                        cleanup_partial();
+                         err = "native dense packed upload " + tensor.name + ": " + cudaGetErrorString(packed_status);
+                         return false;
+                     }
+@@ -558,17 +717,21 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                     }
+                     const uint64_t bytes = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
+                     void* p = nullptr;
++                    bool p_own = true;
+                     std::vector<uint8_t> q8;
+                     if (f32_inject) q8 = q8_0_of((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1);
+-                    if (cudaMalloc(&p, bytes) != cudaSuccess ||
++                    if (slab.alloc(&p, bytes, &p_own) != cudaSuccess ||
+                         cudaMemcpy(p, f32_inject ? (const void*) q8.data() : gguf.tensor_data(tensor), bytes,
+                                    cudaMemcpyHostToDevice) != cudaSuccess) {
++                        if (p_own && p) cudaFree(p);
++                        cleanup_partial();
+                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
+                     }
+                     ref.hc_q8 = p;
+                     weights_.push_back(p);
++                    if (p_own) extra_owned.push_back(p);
+                     hc_q8_bytes += bytes;
+-                    allocated += alloc_bytes(bytes);
++                    allocated += slab.active ? slab_align(bytes) : alloc_bytes(bytes);
+                     strata::core::manifest::instance().tensors("dense_hc_q8_copy", f32_inject ? "F32->Q8_0" : "Q8_0", 1, bytes);
+                 }
+         }
+@@ -588,13 +751,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                 }
+                 const uint64_t nb = (uint64_t) ref.elements / 32, bytes = nb * 34;
+                 void* p = nullptr;
+-                if (cudaMalloc(&p, bytes) != cudaSuccess) { err = "native dense (STRATA_HC_Q8) alloc " + name; return false; }
++                bool p_own = true;
++                if (slab.alloc(&p, bytes, &p_own) != cudaSuccess) { cleanup_partial(); err = "native dense (STRATA_HC_Q8) alloc " + name; return false; }
+                 weights_.push_back(p);
++                if (p_own) extra_owned.push_back(p);
+                 if (skipped) {
+                     std::vector<uint16_t> host;
+-                    if (!table.read_bf16_host(name, host, err)) return false;
++                    if (!table.read_bf16_host(name, host, err)) { cleanup_partial(); return false; }
+                     const std::vector<uint8_t> q8 = q8_0_of_bf16(host.data(), (uint64_t) host.size());
+                     if (cudaMemcpy(p, q8.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
++                        cleanup_partial();
+                         err = "native dense (STRATA_HC_Q8) upload " + name; return false;
+                     }
+                 } else {
+@@ -602,7 +768,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                 }
+                 ref.hc_q8 = p;
+                 hc_q8_bytes += bytes;
+-                allocated += alloc_bytes(bytes);
++                allocated += slab.active ? slab_align(bytes) : alloc_bytes(bytes);
+                 ++made;
+             }
+             if (made && (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess)) {
+@@ -618,8 +784,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                 for (int c = 0; c < 2; ++c)
+                     for (int i = 0; i < 2; ++i) {
+                         void* b = nullptr;
+-                        if (cudaMalloc(&b, (size_t) elems * 2) != cudaSuccess) { err = "native dense (STRATA_HC_Q8): scratch alloc"; return false; }
++                        bool b_own = true;
++                        if (slab.alloc(&b, (size_t) elems * 2, &b_own) != cudaSuccess) { cleanup_partial(); err = "native dense (STRATA_HC_Q8): scratch alloc"; return false; }
+                         weights_.push_back(b);
++                        if (b_own) extra_owned.push_back(b);
+                         g_hc_scratch[dev][c][i] = b;
+                     }
+                 for (int i = 0; i < 2; ++i)
+@@ -653,9 +821,24 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                 packed_keys_.push_back(item.data.get());
+                 packed_bytes += item.bytes;
+                 ++packed_count;
+-                weights_.push_back(item.packed.release());
++                bool p_own = false;
++                void* pp = item.packed.release(&p_own);
++                weights_.push_back(pp);
++                if (p_own) owned_allocs_.push_back(pp);
+             }
+-            weights_.push_back(item.data.release());
++            bool d_own = false;
++            void* dp = item.data.release(&d_own);
++            weights_.push_back(dp);
++            if (d_own) owned_allocs_.push_back(dp);
++        }
++        for (void* p : extra_owned) owned_allocs_.push_back(p);
++        extra_owned.clear();
++        if (slab.active && slab.base != nullptr) {
++            owned_allocs_.push_back(slab.base);
++            std::fprintf(stderr, "native dense: STRATA_HIP_SLAB_ARENA=1 packed %zu tensors into 1 slab (%.1f / %.1f MiB used, %zu individual allocs)\n",
++                         slab.carved_count, (double) slab.off / 1048576.0, (double) slab.cap / 1048576.0,
++                         owned_allocs_.size() - 1);
++            slab.base = nullptr;
+         }
+         if (packed_count)
+             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
+diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
+index eb7c84a..5e49f03 100644
+--- a/engine/src/core/session.cpp
++++ b/engine/src/core/session.cpp
+@@ -323,6 +323,11 @@ bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, Sessi
+             return false;
+         }
+     }
++    static const bool extra_flush = [] {
++        const char* v = std::getenv("STRATA_HGL_EXTRA_FLUSH");
++        return v != nullptr && v[0] == '1';
++    }();
++    if (extra_flush) (void) cudaStreamQuery(cs);
+     return true;
+ }
+ 
+@@ -348,6 +353,11 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base,
+             return false;
+         }
+     }
++    static const bool extra_flush_full = [] {
++        const char* v = std::getenv("STRATA_HGL_EXTRA_FLUSH");
++        return v != nullptr && v[0] == '1';
++    }();
++    if (extra_flush_full) (void) cudaStreamQuery(cs);
+     return true;
+ }
+ 
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index e63a340..917e0ae 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -1052,6 +1052,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+     rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
+     strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
+     strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
++    strata::kernels::rdna_q80_wmma_init();      // Iter 11a: pre-alloc WMMA split-K partial buffer outside graph capture
+     wt_ = &wt;
+     g_ = &g;
+     ss_ = &ss;
+diff --git a/engine/src/hy4flash/run/hy4_graph.hip.h b/engine/src/hy4flash/run/hy4_graph.hip.h
+index bccfcaa..5d9e8d3 100644
+--- a/engine/src/hy4flash/run/hy4_graph.hip.h
++++ b/engine/src/hy4flash/run/hy4_graph.hip.h
+@@ -3383,6 +3383,11 @@ public:
+             }
+             HCK(hipGraphLaunch(ent->g_tail_last, st));
+         }
++        static const bool extra_flush = [] {
++            const char* v = std::getenv("STRATA_HGL_EXTRA_FLUSH");
++            return v != nullptr && v[0] == '1';
++        }();
++        if (extra_flush) (void) hipStreamQuery(st);
+         // Update host-side capture metadata for DFly2
+         last_use_list = use_list;
+         if (dfly_cap) {
+diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
+index f778d2e..5e07ed2 100644
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -3724,6 +3724,16 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
+ 
+ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
+                        int n_in, int n_out, int ncols, void* stream) {
++    // Iter 11a: when STRATA_RDNA_Q80_WMMA=1 is explicitly requested, prioritize WMMA over q8_packed_mmvq
++    // for T=9..16 (while preserving exact bf1617e dispatch when STRATA_RDNA_Q80_WMMA is unset/0).
++    static const bool wmma_prefer_packed = [] {
++        const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
++        return v != nullptr && v[0] == '1';
++    }();
++    if (wmma_prefer_packed && ncols >= 4 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
++        launch_check();
++        return;
++    }
+     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+     if (ncols >= 4 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+diff --git a/engine/src/kernels/cuda/rdna_mmvq.cu b/engine/src/kernels/cuda/rdna_mmvq.cu
+index 4239847..380a14a 100644
+--- a/engine/src/kernels/cuda/rdna_mmvq.cu
++++ b/engine/src/kernels/cuda/rdna_mmvq.cu
+@@ -562,7 +562,9 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
+     if (part != nullptr && row_blocks < target_wgs && nb >= 8) {
+         const int want = (target_wgs + row_blocks - 1) / row_blocks;
+         const int max_by_k = nb / 4;
+-        const int max_by_buf = (int) (kWmmaPartFloats / ((size_t) ncols * (size_t) n_out));
++        // Iter 11a: use max ncols (16) instead of runtime ncols so split_k (and FP32 reduction order)
++        // is bitwise invariant across all ncols in [min_t..16].
++        const int max_by_buf = (int) (kWmmaPartFloats / ((size_t) 16 * (size_t) n_out));
+         int sk = want;
+         if (sk > 16) sk = 16;
+         if (sk > max_by_k) sk = max_by_k;
+diff --git a/engine/src/prefill/moe_fused_iq.cu b/engine/src/prefill/moe_fused_iq.cu
+index e42f751..cfbd178 100644
+--- a/engine/src/prefill/moe_fused_iq.cu
++++ b/engine/src/prefill/moe_fused_iq.cu
+@@ -3234,6 +3234,13 @@ bool q6k_hip_requested() {
+     static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q6K"); return v != nullptr && v[0] == '1'; }();
+     return on;
+ }
++bool h11p_q4kd_wanted() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_PF_H11P_Q4KD");
++        return v != nullptr && v[0] == '1';
++    }();
++    return on && (D_ROWS_K % 256 == 0) && h11p_wanted();
++}
+ #endif
+ bool d_covered_on(int t, const DevInfo& d) {
+ #if defined(__HIPCC__)
+@@ -3242,6 +3249,7 @@ bool d_covered_on(int t, const DevInfo& d) {
+     if (t == T_Q8_0 && d.w12 && (q8d_hip_requested() || q8gu_hip_requested() || q6k_hip_requested())) return true;   // (behind an i-quant gate/up with Q8D, a Q8_0 one with Q8GU, a Q6_K one with Q6K: native_supported)
+     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
+     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
++    if (t == T_Q4_K) return d.g11_wmma && !d.w12 && h11p_q4kd_wanted();   // Iter 11a: opt-in STRATA_PF_H11P_Q4KD=1 gfx11 WMMA Q4_K down
+ #else
+     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
+     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
+@@ -3681,7 +3689,8 @@ bool h11p_takes_pair(int gu_type, int d_type) {
+                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
+                        gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
+     const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0 ||
+-                      ((d_type == T_Q5_K || d_type == T_Q6_K) && D_ROWS_K % 256 == 0);
++                      ((d_type == T_Q5_K || d_type == T_Q6_K) && D_ROWS_K % 256 == 0) ||
++                      (d_type == T_Q4_K && h11p_q4kd_wanted());
+     return gu_ok && d_ok;
+ #else
+     (void) gu_type; (void) d_type;
+@@ -3782,7 +3791,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
+             else if (g.d_type == T_Q8_0) STRATA_NH_D(T_Q8_0);
+             else if (g.d_type == T_NVFP4) STRATA_NH_D(T_NVFP4);
+             else if constexpr (D_ROWS_K % 256 == 0) {
+-                if (g.d_type == T_Q5_K) STRATA_NH_D(T_Q5_K);
++                if (g.d_type == T_Q4_K) STRATA_NH_D(T_Q4_K);
++                else if (g.d_type == T_Q5_K) STRATA_NH_D(T_Q5_K);
+                 else if (g.d_type == T_Q6_K) STRATA_NH_D(T_Q6_K);
+                 else STRATA_NH_D(T_IQ4_NL);
+             }
+@@ -3791,6 +3801,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
+             ck(cudaGetLastError(), "experts_native (h11p)");
+             return;
+         }
++        // Iter 11a safety guard: T_Q4_K and T_NVFP4 down projections are ONLY implemented in native_h11p_kernel;
++        // never silently fall through to w11/f16 where they would be mis-dispatched as T_IQ4_NL.
++        if (g.d_type == T_Q4_K || g.d_type == T_NVFP4) {
++            std::fprintf(stderr,
++                         "prefill fused experts (native): FATAL d_type %d requires h11p (x16=%p rot=%d h_bytes=%zu need=%zu)\n",
++                         g.d_type, g_p1a_x16, (int) g_rot_on, g_p1a_h_bytes, (size_t) n * kMoeFF * 2);
++            std::exit(1);
++        }
+         // W (X1): LDS alias of the H tile + waves_per_eu(8) (192 VGPRs) + 4 blocks per WGP, only for the types whose
+         // kernels do not spill under the cap (measured: gate/up IQ2_*, IQ3_*, IQ4_XS 0-5 regs; down IQ4_NL 11, Q8_0 / Q2_0 0;
+         // Q4_K / Q5_K gate/up and Q5_1 down spill 100+ and keep the old launch).
+@@ -3893,9 +3911,17 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
+         else if constexpr (D_ROWS_K % 256 == 0) {
+             if (g.d_type == T_Q5_K) native_w11_kernel<T_Q5_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+             else if (g.d_type == T_Q6_K) native_w11_kernel<T_Q6_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+-            else STRATA_NW_D(T_IQ4_NL);
++            else if (g.d_type == T_IQ4_NL) STRATA_NW_D(T_IQ4_NL);
++            else {
++                std::fprintf(stderr, "prefill fused experts (native): FATAL unexpected d_type %d in w11 fallback\n", g.d_type);
++                std::exit(1);
++            }
++        }
++        else if (g.d_type == T_IQ4_NL) STRATA_NW_D(T_IQ4_NL);
++        else {
++            std::fprintf(stderr, "prefill fused experts (native): FATAL unexpected d_type %d in w11 fallback\n", g.d_type);
++            std::exit(1);
+         }
+-        else STRATA_NW_D(T_IQ4_NL);
+ #undef STRATA_NW_D
+ #undef STRATA_F16_LAUNCH
+         ck(cudaGetLastError(), "experts_native");
+diff --git a/engine/src/program/applocal_hip_hook.cpp b/engine/src/program/applocal_hip_hook.cpp
+new file mode 100644
+index 0000000..756ee2d
+--- /dev/null
++++ b/engine/src/program/applocal_hip_hook.cpp
+@@ -0,0 +1,46 @@
++// Windows HIP app-local amdhip64_7.dll delay-load hook (Iter 11a, ZERO System32/registry edits).
++// Activated ONLY when STRATA_APPLOCAL_HIP=1 is set in the environment; otherwise returns nullptr
++// so Windows resolves amdhip64_7.dll identically to stock builds.
++#if defined(_WIN32)
++#include <windows.h>
++#include <delayimp.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++static FARPROC WINAPI strata_applocal_hip_dli_hook(unsigned dliNotify, PDelayLoadInfo pdli) {
++    if (dliNotify == dliNotePreLoadLibrary && pdli != nullptr && pdli->szDll != nullptr &&
++        _stricmp(pdli->szDll, "amdhip64_7.dll") == 0) {
++        const char* env = std::getenv("STRATA_APPLOCAL_HIP");
++        if (env != nullptr && env[0] == '1') {
++            char exe[MAX_PATH * 2] = {};
++            const DWORD n = GetModuleFileNameA(nullptr, exe, (DWORD) sizeof(exe));
++            if (n > 0 && n < sizeof(exe)) {
++                char* slash = std::strrchr(exe, '\\');
++                if (slash == nullptr) slash = std::strrchr(exe, '/');
++                if (slash != nullptr) {
++                    slash[1] = '\0';
++                    char kpack[MAX_PATH * 2] = {};
++                    std::snprintf(kpack, sizeof(kpack), "%srocm_kpack.dll", exe);
++                    if (GetFileAttributesA(kpack) != INVALID_FILE_ATTRIBUTES) {
++                        (void) LoadLibraryExA(kpack, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
++                    }
++                    char dll[MAX_PATH * 2] = {};
++                    std::snprintf(dll, sizeof(dll), "%samdhip64_7.dll", exe);
++                    if (GetFileAttributesA(dll) != INVALID_FILE_ATTRIBUTES) {
++                        HMODULE h = LoadLibraryExA(dll, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
++                        if (h != nullptr) {
++                            return reinterpret_cast<FARPROC>(h);
++                        }
++                        std::fprintf(stderr, "strata applocal_hip: LoadLibraryExA(%s) failed (err=%lu)\n",
++                                     dll, (unsigned long) GetLastError());
++                    }
++                }
++            }
++        }
++    }
++    return nullptr;
++}
++
++extern "C" const PfnDliHook __pfnDliNotifyHook2 = strata_applocal_hip_dli_hook;
++#endif
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 37092ed..2fae5a6 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -43,6 +43,16 @@
+ #include "strata/core/low_vram_rules.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/core/batch_telemetry.hpp"
++#if defined(STRATA_USE_HIP) && defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <psapi.h>
++#endif
+ #include "strata/core/dma_batch.hpp"
+ #include "strata/program/adaptive_range.hpp"
+ #include "strata/core/run_manifest.hpp"
+@@ -3802,6 +3812,54 @@ void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<in
+ // with STRATA_LOGITS_DUMP the same logits byte for byte (RTX A6000, IQ3_S pack, MTP spec 4, default cache; decode about 3% slower than the default flags).
+ static bool g_deterministic = false;
+ 
++#if defined(STRATA_USE_HIP) && defined(_WIN32)
++static void audit_hip_dlls(const char* phase) {
++    const char* req = std::getenv("STRATA_REQUIRE_APPLOCAL_HIP");
++    const char* applocal = std::getenv("STRATA_APPLOCAL_HIP");
++    const bool require_local = (req != nullptr && req[0] == '1');
++    const bool log_all = require_local || (applocal != nullptr && applocal[0] == '1');
++    if (!log_all) return;
++    char exe[MAX_PATH * 2] = {};
++    const DWORD en = GetModuleFileNameA(nullptr, exe, (DWORD) sizeof(exe));
++    std::string exe_dir;
++    if (en > 0 && en < sizeof(exe)) {
++        exe_dir.assign(exe, en);
++        const size_t cut = exe_dir.find_last_of("\\/");
++        if (cut != std::string::npos) exe_dir.resize(cut + 1);
++    }
++    HMODULE mods[1024] = {};
++    DWORD needed = 0;
++    int amdhip_count = 0;
++    bool amdhip_in_appdir = false;
++    std::string expected_hip = exe_dir + "amdhip64_7.dll";
++    if (K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) {
++        const DWORD count = needed / sizeof(HMODULE);
++        for (DWORD i = 0; i < count; ++i) {
++            char p[MAX_PATH * 2] = {};
++            if (K32GetModuleFileNameExA(GetCurrentProcess(), mods[i], p, (DWORD) sizeof(p)) == 0) continue;
++            std::string sp(p);
++            std::string lo = sp;
++            for (char& c : lo) c = (char) std::tolower((unsigned char) c);
++            if (lo.find("amdhip64") != std::string::npos || lo.find("rocm_kpack") != std::string::npos ||
++                lo.find("amd_comgr") != std::string::npos || lo.find("hipblas") != std::string::npos ||
++                lo.find("rocblas") != std::string::npos) {
++                std::fprintf(stderr, "strata hip_dll_audit[%s]: %s\n", phase, sp.c_str());
++                if (lo.find("amdhip64") != std::string::npos) {
++                    ++amdhip_count;
++                    if (_stricmp(sp.c_str(), expected_hip.c_str()) == 0) amdhip_in_appdir = true;
++                }
++            }
++        }
++    }
++    if (require_local && (amdhip_count != 1 || !amdhip_in_appdir)) {
++        std::fprintf(stderr,
++                     "strata hip_dll_audit[%s]: FATAL STRATA_REQUIRE_APPLOCAL_HIP=1 violated (amdhip_count=%d, in_appdir=%d, expected=%s)\n",
++                     phase, amdhip_count, (int) amdhip_in_appdir, expected_hip.c_str());
++        std::exit(1);
++    }
++}
++#endif
++
+ #if defined(STRATA_USE_HIP) && defined(_WIN32)
+ static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
+ #else
+@@ -3835,6 +3893,7 @@ int main(int argc, char** argv) {
+             }
+         }
+     }
++    audit_hip_dlls("early");
+ #endif
+     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
+     for (int i = 1; i < argc && i < 3; ++i) {
+@@ -8947,6 +9006,7 @@ int main(int argc, char** argv) {
+         // HIP before arena/file-tier registration; keep async overlap on Linux HIP.
+ #if defined(_WIN32)
+         if (named) strata::prefill::warm_gemm_libraries(dev);
++        audit_hip_dlls("post-warm");
+ #else
+         if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+ #endif
+@@ -16719,6 +16779,9 @@ int main(int argc, char** argv) {
+             g_startup_vram_free_mib.store(free_mib);   // the first request's note compares with this
+             if (free_mib >= 256) {
+                 std::fprintf(stderr, "strata serve: %lld MiB of VRAM free with everything loaded\n", (long long) free_mib);
++#if defined(STRATA_USE_HIP)
++                strata::hip_compat::audit_dump("post-load");
++#endif
+                 if (g_cache_free_after_write_mib.load() >= 0)   // QPERF: what the load took after the expert cache, against what the cache sizing priced
+                     std::fprintf(stderr, "strata serve: after the expert cache was written %lld MiB were free; %lld MiB were taken since (priced: %lld MiB of draft "
+                                          "head and buffers + %lld MiB for the rest), %lld MiB of it for the rest\n",
+diff --git a/engine/tests/cuda/iter11a_parity_test.cpp b/engine/tests/cuda/iter11a_parity_test.cpp
+new file mode 100644
+index 0000000..345420a
+--- /dev/null
++++ b/engine/tests/cuda/iter11a_parity_test.cpp
+@@ -0,0 +1,422 @@
++// Standalone <50 ms HIP parity test for Iter 11a Track 2 kernels:
++// 1. native_h11p_kernel<T_Q4_K> down projection (STRATA_PF_FUSED=1 STRATA_PF_F16=2 STRATA_PF_H11P_Q4KD=1)
++// 2. rdna_q80_wmma_mmvq deterministic split_k across T=9..16 (STRATA_RDNA_Q80_WMMA=1 STRATA_RDNA_Q6K=1)
++
++#include "strata/kernels/native_mmvq.hpp"
++#include "strata/prefill/moe_fused.hpp"
++#include "strata/prefill/moe_fused_iq.hpp"
++
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++// Minimal IEEE-754 half <-> float conversion (host oracle)
++uint16_t f32_to_f16(float f) {
++    uint32_t x;
++    std::memcpy(&x, &f, 4);
++    uint32_t sign = (x >> 16) & 0x8000u;
++    int32_t exp = (int32_t)((x >> 23) & 0xffu) - 127 + 15;
++    uint32_t mant = x & 0x7fffffu;
++    if (exp <= 0) return (uint16_t)sign;
++    if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
++    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
++}
++
++float f16_to_f32(uint16_t h) {
++    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
++    uint32_t exp = (h >> 10) & 0x1fu;
++    uint32_t mant = h & 0x3ffu;
++    uint32_t f;
++    if (exp == 0) {
++        if (mant == 0) f = sign;
++        else {
++            exp = 127 - 14;
++            while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
++            mant &= 0x3ffu;
++            f = sign | (exp << 23) | (mant << 13);
++        }
++    } else if (exp == 31) {
++        f = sign | 0x7f800000u | (mant << 13);
++    } else {
++        f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
++    }
++    float out;
++    std::memcpy(&out, &f, 4);
++    return out;
++}
++
++uint32_t lcg(uint32_t& s) {
++    s = s * 1664525u + 1013904223u;
++    return s;
++}
++
++float rand_sym(uint32_t& s, float amp) {
++    return ((float)(lcg(s) & 0xffffu) / 32768.0f - 1.0f) * amp;
++}
++
++// GGML Q4_K block (144 bytes per 256 elements):
++// uint16 d, uint16 dmin, uint8 scales[12], uint8 qs[128]
++constexpr int kQ4KBlockBytes = 144;
++constexpr int kQ4KBlockElems = 256;
++
++void get_q4k_scale_min(int j, const uint8_t* q, uint8_t& sc, uint8_t& m) {
++    if (j < 4) {
++        sc = q[j] & 63;
++        m = q[j + 4] & 63;
++    } else {
++        sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
++        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
++    }
++}
++
++void fill_random_q4k_block(uint8_t* blk, uint32_t& rng, float scale_amp) {
++    uint16_t d = f32_to_f16(scale_amp * (0.25f + 0.75f * (float)(lcg(rng) & 0xffu) / 255.0f));
++    uint16_t dmin = f32_to_f16(scale_amp * (0.10f + 0.40f * (float)(lcg(rng) & 0xffu) / 255.0f));
++    std::memcpy(blk + 0, &d, 2);
++    std::memcpy(blk + 2, &dmin, 2);
++    for (int i = 0; i < 12; ++i) blk[4 + i] = (uint8_t)(lcg(rng) & 0x3fu);
++    for (int i = 0; i < 128; ++i) blk[16 + i] = (uint8_t)(lcg(rng) & 0xffu);
++}
++
++void dequant_q4k_row(const uint8_t* row, int cols, std::vector<double>& out) {
++    out.resize((size_t)cols);
++    const int nb = cols / kQ4KBlockElems;
++    for (int b = 0; b < nb; ++b) {
++        const uint8_t* p = row + b * kQ4KBlockBytes;
++        uint16_t dh, dmh;
++        std::memcpy(&dh, p + 0, 2);
++        std::memcpy(&dmh, p + 2, 2);
++        const double d = (double)f16_to_f32(dh);
++        const double dmin = (double)f16_to_f32(dmh);
++        const uint8_t* sc = p + 4;
++        const uint8_t* qs = p + 16;
++        int is = 0;
++        for (int j = 0; j < 256; j += 64) {
++            uint8_t s1, m1, s2, m2;
++            get_q4k_scale_min(is + 0, sc, s1, m1);
++            get_q4k_scale_min(is + 1, sc, s2, m2);
++            const double d1 = d * s1, mn1 = dmin * m1;
++            const double d2 = d * s2, mn2 = dmin * m2;
++            for (int l = 0; l < 32; ++l) {
++                out[b * 256 + j + l] = d1 * (qs[l] & 0xF) - mn1;
++                out[b * 256 + j + 32 + l] = d2 * (qs[l] >> 4) - mn2;
++            }
++            qs += 32;
++            is += 2;
++        }
++    }
++}
++
++// GGML Q8_0 block (34 bytes per 32 elements): uint16 d, int8 qs[32]
++constexpr int kQ80BlockBytes = 34;
++
++void fill_random_q80_matrix(std::vector<uint8_t>& buf, int n_in, int n_out, uint32_t& rng) {
++    const int nb = n_in / 32;
++    buf.resize((size_t)n_out * (size_t)nb * kQ80BlockBytes);
++    for (int r = 0; r < n_out; ++r) {
++        for (int b = 0; b < nb; ++b) {
++            uint8_t* p = buf.data() + ((size_t)r * nb + b) * kQ80BlockBytes;
++            uint16_t d = f32_to_f16(0.005f + 0.015f * (float)(lcg(rng) & 0xffu) / 255.0f);
++            std::memcpy(p, &d, 2);
++            int8_t* qs = reinterpret_cast<int8_t*>(p + 2);
++            for (int i = 0; i < 32; ++i) {
++                int v = (int)(lcg(rng) % 255u) - 127;
++                qs[i] = (int8_t)v;
++            }
++        }
++    }
++}
++
++void ref_q80_matvec(const uint8_t* w, const float* x, int n_in, int n_out, int ncols, std::vector<double>& y) {
++    const int nb = n_in / 32;
++    y.assign((size_t)ncols * (size_t)n_out, 0.0);
++    for (int c = 0; c < ncols; ++c) {
++        const float* xc = x + (size_t)c * n_in;
++        for (int r = 0; r < n_out; ++r) {
++            double acc = 0.0;
++            for (int b = 0; b < nb; ++b) {
++                const uint8_t* p = w + ((size_t)r * nb + b) * kQ80BlockBytes;
++                uint16_t dh;
++                std::memcpy(&dh, p, 2);
++                const double d = (double)f16_to_f32(dh);
++                const int8_t* qs = reinterpret_cast<const int8_t*>(p + 2);
++                double dot = 0.0;
++                for (int i = 0; i < 32; ++i) dot += (double)qs[i] * (double)xc[b * 32 + i];
++                acc += d * dot;
++            }
++            y[(size_t)c * n_out + r] = acc;
++        }
++    }
++}
++
++struct Metrics {
++    double max_abs = 0.0;
++    double rel_l2 = 0.0;
++    double cosine = 0.0;
++    double kl = 0.0;
++};
++
++Metrics compare_vectors(const float* got, const double* ref, size_t n) {
++    Metrics m;
++    double diff2 = 0.0, ref2 = 0.0, got2 = 0.0, dot = 0.0;
++    double max_r = -1e30, max_g = -1e30;
++    for (size_t i = 0; i < n; ++i) {
++        double g = (double)got[i], r = ref[i];
++        double d = std::fabs(g - r);
++        if (d > m.max_abs) m.max_abs = d;
++        diff2 += d * d;
++        ref2 += r * r;
++        got2 += g * g;
++        dot += g * r;
++        if (r > max_r) max_r = r;
++        if (g > max_g) max_g = g;
++    }
++    m.rel_l2 = std::sqrt(diff2) / (std::sqrt(ref2) + 1e-12);
++    m.cosine = dot / (std::sqrt(ref2 * got2) + 1e-12);
++    double sr = 0.0, sg = 0.0;
++    for (size_t i = 0; i < n; ++i) {
++        sr += std::exp(ref[i] - max_r);
++        sg += std::exp((double)got[i] - max_g);
++    }
++    double kl = 0.0;
++    for (size_t i = 0; i < n; ++i) {
++        double pr = std::exp(ref[i] - max_r) / sr;
++        double pg = std::exp((double)got[i] - max_g) / sg;
++        if (pr > 1e-15 && pg > 1e-15) kl += pr * std::log(pr / pg);
++    }
++    m.kl = kl;
++    return m;
++}
++
++bool test_h11p_q4kd() {
++    using namespace strata::prefill::fused;
++    constexpr int T_Q4_K = 12;
++    const int n_embd = kMoeEmbd;
++    const int n_ff = kMoeFF;
++    std::printf("[TEST 1] native_h11p_kernel<T_Q4_K> (n_embd=%d, n_ff=%d)\n", n_embd, n_ff);
++    if (!native_supported(T_Q4_K, T_Q4_K) || !h11p_takes_pair(T_Q4_K, T_Q4_K)) {
++        std::fprintf(stderr, "FAIL: native_supported(12,12)=%d h11p_takes_pair(12,12)=%d (set STRATA_PF_FUSED=1 STRATA_PF_F16=2 STRATA_PF_H11P_Q4KD=1)\n",
++                     (int)native_supported(T_Q4_K, T_Q4_K), (int)h11p_takes_pair(T_Q4_K, T_Q4_K));
++        return false;
++    }
++
++    constexpr int n_tokens = 16;
++    constexpr int k_top = 2;
++    constexpr int n_expert = 4;
++    const int64_t n_rows = (int64_t)n_tokens * k_top;
++
++    const size_t gu_row = (size_t)(n_embd / kQ4KBlockElems) * kQ4KBlockBytes;
++    const size_t d_row = (size_t)(n_ff / kQ4KBlockElems) * kQ4KBlockBytes;
++    const size_t gate_bytes = (size_t)n_ff * gu_row;
++    const size_t up_bytes = (size_t)n_ff * gu_row;
++    const size_t down_bytes = (size_t)n_embd * d_row;
++    const size_t blob_bytes = gate_bytes + up_bytes + down_bytes;
++
++    uint32_t rng = 0x11a01234u;
++    std::vector<std::vector<uint8_t>> h_blobs(n_expert, std::vector<uint8_t>(blob_bytes));
++    for (int e = 0; e < n_expert; ++e) {
++        for (int r = 0; r < n_ff; ++r) {
++            for (int b = 0; b < n_embd / 256; ++b) {
++                fill_random_q4k_block(h_blobs[e].data() + r * gu_row + b * kQ4KBlockBytes, rng, 0.008f);
++                fill_random_q4k_block(h_blobs[e].data() + gate_bytes + r * gu_row + b * kQ4KBlockBytes, rng, 0.008f);
++            }
++        }
++        for (int r = 0; r < n_embd; ++r) {
++            for (int b = 0; b < n_ff / 256; ++b) {
++                fill_random_q4k_block(h_blobs[e].data() + gate_bytes + up_bytes + r * d_row + b * kQ4KBlockBytes, rng, 0.012f);
++            }
++        }
++    }
++
++    std::vector<float> h_x((size_t)n_tokens * n_embd);
++    std::vector<uint16_t> h_x16((size_t)n_tokens * n_embd);
++    for (size_t i = 0; i < h_x.size(); ++i) {
++        float v = rand_sym(rng, 0.35f);
++        h_x16[i] = f32_to_f16(v);
++        h_x[i] = f16_to_f32(h_x16[i]);
++    }
++    std::vector<int32_t> h_ids(n_rows);
++    for (int t = 0; t < n_tokens; ++t) {
++        h_ids[t * k_top + 0] = (t % n_expert);
++        h_ids[t * k_top + 1] = ((t + 1) % n_expert);
++    }
++
++    // Upload to GPU
++    uint8_t* d_blobs[n_expert] = {};
++    for (int e = 0; e < n_expert; ++e) {
++        cudaMalloc(&d_blobs[e], blob_bytes);
++        cudaMemcpy(d_blobs[e], h_blobs[e].data(), blob_bytes, cudaMemcpyHostToDevice);
++    }
++    uint16_t* d_x16 = nullptr;
++    int32_t *d_ids = nullptr, *d_slot = nullptr, *d_src = nullptr;
++    void *d_scratch = nullptr, *d_ha = nullptr;
++    float* d_dm = nullptr;
++    const size_t h_bytes = (size_t)n_rows * n_ff * 2;
++    cudaMalloc(&d_x16, h_x16.size() * 2);
++    cudaMemcpy(d_x16, h_x16.data(), h_x16.size() * 2, cudaMemcpyHostToDevice);
++    cudaMalloc(&d_ids, n_rows * 4);
++    cudaMemcpy(d_ids, h_ids.data(), n_rows * 4, cudaMemcpyHostToDevice);
++    cudaMalloc(&d_slot, n_rows * 4);
++    cudaMalloc(&d_src, n_rows * 4);
++    cudaMalloc(&d_scratch, group_bytes(n_rows, n_expert));
++    cudaMalloc(&d_ha, std::max(h_bytes, act_bytes(n_rows, n_ff)));
++    cudaMalloc(&d_dm, (size_t)n_rows * n_embd * sizeof(float));
++    cudaMemset(d_dm, 0, (size_t)n_rows * n_embd * sizeof(float));
++
++    group(d_ids, n_rows, k_top, n_expert, d_scratch, d_slot, d_src, nullptr);
++    Batch batch{};
++    batch.e0 = 0;
++    batch.e1 = n_expert;
++    for (int e = 0; e < n_expert; ++e) batch.blob[e] = d_blobs[e];
++    NativeGeom geom{};
++    geom.gu_type = T_Q4_K;
++    geom.d_type = T_Q4_K;
++    geom.gu_row = gu_row;
++    geom.d_row = d_row;
++    geom.up_off = gate_bytes;
++    geom.down_off = gate_bytes + up_bytes;
++
++    want_dm_f16(false);
++    p1a_input(d_x16, h_bytes);
++    experts_native(batch, geom, n_expert, n_rows, d_scratch, nullptr, d_src, d_ha, d_dm, nullptr);
++    p1a_input(nullptr, 0);
++    cudaError_t ce = cudaDeviceSynchronize();
++    if (ce != cudaSuccess) {
++        std::fprintf(stderr, "FAIL: experts_native sync error: %s\n", cudaGetErrorString(ce));
++        return false;
++    }
++
++    std::vector<int32_t> h_slot(n_rows), h_src(n_rows);
++    std::vector<float> h_dm((size_t)n_rows * n_embd);
++    cudaMemcpy(h_slot.data(), d_slot, n_rows * 4, cudaMemcpyDeviceToHost);
++    cudaMemcpy(h_src.data(), d_src, n_rows * 4, cudaMemcpyDeviceToHost);
++    cudaMemcpy(h_dm.data(), d_dm, h_dm.size() * sizeof(float), cudaMemcpyDeviceToHost);
++
++    // Build CPU FP64 oracle for every routed row
++    std::vector<double> ref_dm((size_t)n_rows * n_embd, 0.0);
++    std::vector<double> w_row;
++    std::vector<double> gate_v(n_ff), up_v(n_ff), act_h(n_ff);
++    for (int64_t pair = 0; pair < n_rows; ++pair) {
++        const int e = h_ids[pair];
++        const int tok = (int)(pair / k_top);
++        const int row_idx = h_slot[pair];
++        const float* x = h_x.data() + (size_t)tok * n_embd;
++        for (int f = 0; f < n_ff; ++f) {
++            dequant_q4k_row(h_blobs[e].data() + f * gu_row, n_embd, w_row);
++            double gsum = 0.0;
++            for (int k = 0; k < n_embd; ++k) gsum += w_row[k] * (double)x[k];
++            dequant_q4k_row(h_blobs[e].data() + gate_bytes + f * gu_row, n_embd, w_row);
++            double usum = 0.0;
++            for (int k = 0; k < n_embd; ++k) usum += w_row[k] * (double)x[k];
++            double silu = gsum / (1.0 + std::exp(-gsum));
++            // Match h11p's FP16 intermediate H storage
++            act_h[f] = (double)f16_to_f32(f32_to_f16((float)(silu * usum)));
++        }
++        for (int o = 0; o < n_embd; ++o) {
++            dequant_q4k_row(h_blobs[e].data() + gate_bytes + up_bytes + o * d_row, n_ff, w_row);
++            double dsum = 0.0;
++            for (int f = 0; f < n_ff; ++f) dsum += w_row[f] * act_h[f];
++            ref_dm[(size_t)row_idx * n_embd + o] = dsum;
++        }
++    }
++
++    Metrics m = compare_vectors(h_dm.data(), ref_dm.data(), h_dm.size());
++    std::printf("  native_h11p_kernel<T_Q4_K> vs FP64 oracle: max_abs=%.6f rel_l2=%.6f cos=%.7f KL=%.3e\n",
++                m.max_abs, m.rel_l2, m.cosine, m.kl);
++
++    for (int e = 0; e < n_expert; ++e) cudaFree(d_blobs[e]);
++    cudaFree(d_x16); cudaFree(d_ids); cudaFree(d_slot); cudaFree(d_src);
++    cudaFree(d_scratch); cudaFree(d_ha); cudaFree(d_dm);
++
++    const bool ok = (m.rel_l2 < 1e-2 && m.cosine > 0.9999 && m.kl < 1e-3);
++    std::printf("  RESULT: %s\n", ok ? "PASS" : "FAIL");
++    return ok;
++}
++
++bool test_rdna_q80_wmma() {
++    using namespace strata::kernels;
++    std::printf("[TEST 2] rdna_q80_wmma_mmvq T=9..16 accuracy + cross-ncols determinism\n");
++    rdna_q80_wmma_init();
++
++    cudaStream_t st = nullptr;
++    cudaStreamCreate(&st);
++    const int shapes[2][2] = {{2048, 2048}, {2048, 4096}};
++    const int test_ncols[] = {9, 10, 12, 16};
++    uint32_t rng = 0x11a05678u;
++    bool all_ok = true;
++
++    for (int s = 0; s < 2; ++s) {
++        const int n_in = shapes[s][0], n_out = shapes[s][1];
++        std::vector<uint8_t> h_w;
++        fill_random_q80_matrix(h_w, n_in, n_out, rng);
++        std::vector<float> h_x((size_t)16 * n_in);
++        for (float& v : h_x) v = rand_sym(rng, 0.5f);
++
++        std::vector<double> ref_y;
++        ref_q80_matvec(h_w.data(), h_x.data(), n_in, n_out, 16, ref_y);
++
++        void *d_w = nullptr, *d_xq = nullptr;
++        float *d_x = nullptr, *d_y = nullptr;
++        cudaMalloc(&d_w, h_w.size());
++        cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
++        cudaMalloc(&d_x, h_x.size() * sizeof(float));
++        cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
++        cudaMalloc(&d_xq, native_q8_1_bytes(n_in, 16));
++        cudaMalloc(&d_y, (size_t)16 * n_out * sizeof(float));
++
++        std::vector<float> y_t9;
++        for (int nc : test_ncols) {
++            cudaMemset(d_y, 0, (size_t)16 * n_out * sizeof(float));
++            native_quantize_q8_1(d_x, d_xq, n_in, nc, st);
++            native_q8_0_mmvq(d_w, d_xq, d_y, n_in, n_out, nc, st);
++            cudaError_t ce = cudaStreamSynchronize(st);
++            if (ce != cudaSuccess) {
++                std::fprintf(stderr, "FAIL: sync err at shape %dx%d nc=%d: %s\n", n_in, n_out, nc, cudaGetErrorString(ce));
++                return false;
++            }
++            std::vector<float> got((size_t)nc * n_out);
++            cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
++
++            Metrics m = compare_vectors(got.data(), ref_y.data(), got.size());
++            size_t bit_diffs = 0;
++            if (nc == 9) {
++                y_t9 = got;
++            } else {
++                for (size_t i = 0; i < y_t9.size(); ++i) {
++                    uint32_t a, b;
++                    std::memcpy(&a, &y_t9[i], 4);
++                    std::memcpy(&b, &got[i], 4);
++                    if (a != b) ++bit_diffs;
++                }
++            }
++            std::printf("  shape=%dx%d T=%2d: max_abs=%.6f rel_l2=%.6f cos=%.7f bit_diff_vs_T9=%zu\n",
++                        n_in, n_out, nc, m.max_abs, m.rel_l2, m.cosine, bit_diffs);
++            if (m.rel_l2 >= 2e-2 || m.cosine <= 0.9998 || bit_diffs != 0) all_ok = false;
++        }
++        cudaFree(d_w); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_y);
++    }
++    cudaStreamDestroy(st);
++    std::printf("  RESULT: %s\n", all_ok ? "PASS" : "FAIL");
++    return all_ok;
++}
++
++}  // namespace
++
++int main() {
++    int count = 0;
++    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) {
++        std::fprintf(stderr, "No HIP device found\n");
++        return 1;
++    }
++    bool ok1 = test_h11p_q4kd();
++    bool ok2 = test_rdna_q80_wmma();
++    std::printf("OVERALL: %s\n", (ok1 && ok2) ? "ALL PASS" : "FAILED");
++    return (ok1 && ok2) ? 0 : 1;
++}

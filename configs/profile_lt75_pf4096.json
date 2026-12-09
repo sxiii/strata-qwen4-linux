@@ -1,0 +1,48 @@
+{
+  "name": "profile_lt75_pf4096",
+  "description": "Conservative 1-env profile using --prefill 4096 (matches historical pf4096 deterministic anchor and is recommended when tightening VRAM headroom for multi-slot experiments).",
+  "env": {
+    "STRATA_HIPBLASLT_TUNING": "$RECIPE_DIR/tuning/gfx1100-hipblaslt-100500-qwen4-2048-75row.txt"
+  },
+  "cli_args": [
+    "serve",
+    "--pack", "$MODEL_DIR/pack-iq3xxs-trunk40",
+    "--native", "$MODEL_DIR/qwen4-35b-a3b-iq3xxs-trunk40.gguf",
+    "--native-dense-gguf", "$MODEL_DIR/qwen4-35b-a3b-iq3xxs-trunk40.gguf",
+    "--ple-gguf", "$MODEL_DIR/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+    "--expert-profile", "$MODEL_DIR/expert-profile-40x256.bin",
+    "--expert-cache", "10240",
+    "--max-context", "131072",
+    "--kv", "int8",
+    "--kv-resident", "20480",
+    "--vram-reserve-mib", "1536",
+    "--ple-io", "direct",
+    "--prefill", "4096",
+    "--mtp", "q4_0-dvocab",
+    "--mtp-draft-vocab", "$STRATA_DIR/data/draft_vocab_latin.bin",
+    "--spec", "7",
+    "--spec-min-p", "0.35",
+    "--lookup-chain", "4",
+    "--host", "127.0.0.1",
+    "--port", "8080"
+  ],
+  "expected_vram_free_mib": {
+    "startup": 3752,
+    "min_during_run": 4045
+  },
+  "measured_reference": {
+    "prefill_chunk": 4096,
+    "pp8192_tok_s": 2955.5,
+    "pp18k_tok_s": 3187.4,
+    "pp24k_tok_s": 3027.6,
+    "pp45k_tok_s": 2983.0,
+    "p18k_decode_tok_s": 352.6,
+    "p18k_sha12": "a1b3dfaa02f6",
+    "long_form_anchors_ab": {
+      "anchor_a_sha16": "311a197f86954631",
+      "anchor_a_ctok": 3548,
+      "anchor_b_sha16": "8bced20e83885dd7",
+      "anchor_b_ctok": 5538
+    }
+  }
+}

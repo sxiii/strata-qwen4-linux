@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:18:15 +0100
+Subject: [PATCH 04/20] perf(mtp): default lossless draft-only sliding window W=4096 with 128 sinks (STRATA_MTP_WINDOW/SINK)
+---
+ engine/src/core/mtp.cpp                   |  3 ++
+ engine/src/kernels/cuda/verify_kernels.cu | 34 ++++++++++++++++-------
+ engine/src/program/generate.cpp           |  2 +-
+ 3 files changed, 28 insertions(+), 11 deletions(-)
+
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index 24129bf..8cf7ca9 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -542,6 +542,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
+     vram_ += sb;
+ 
+     // ---- buffers
++    if (const char* ew = std::getenv("STRATA_MTP_WINDOW"); ew != nullptr && ew[0] != '\0') {
++        window = std::atoll(ew);
++    }
+     window_ = (window > 0 && window < max_cells) ? window : 0;
+     if (floor_on_ && !mapped(64, (void**) &h_floor_, (void**) &m_floor_)) { err = "mtp: the window floor does not fit"; return false; }
+     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index 742576c..58fba9f 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -1165,36 +1165,50 @@ bool argmax_rows_wanted() {
+ }
+ 
+ namespace {
+-__global__ void window_ids_kernel(int32_t* steps, int window, int32_t* ids, long long stride) {
++int mtp_window_sink() {
++    static const int s = [] {
++        const char* v = std::getenv("STRATA_MTP_SINK");
++        if (v == nullptr || v[0] == '\0') return 128;
++        const int x = std::atoi(v);
++        return x > 0 ? x : 0;
++    }();
++    return s;
++}
++
++__global__ void window_ids_kernel(int32_t* steps, int window, int sink, int32_t* ids, long long stride) {
+     const int q = blockIdx.y;
+     int32_t* st = steps + q * 4;
+     const int n_kv = st[1];
+-    const int start = n_kv > window ? n_kv - window : 0;
+-    const int width = n_kv - start;
++    const int width = n_kv > window ? window : n_kv;
++    const int s = (n_kv > window && sink > 0 && sink < window) ? sink : 0;
++    const int tail_start = n_kv - (width - s);
+     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < width; j += gridDim.x * blockDim.x)
+-        ids[q * stride + j] = start + j;
++        ids[q * stride + j] = (j < s) ? j : (tail_start + (j - s));
+     __syncthreads();
+     if (blockIdx.x == 0 && threadIdx.x == 0) st[3] = width;
+ }
+ }  // namespace
+ 
+ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream) {
+-    window_ids_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride);
++    window_ids_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, mtp_window_sink(), ids, (long long) ids_stride);
+     check("window_ids");
+ }
+ 
+ namespace {
+ // window_ids with a floor read from (mapped) memory when the kernel RUNS: the captured graph keeps the pointer, the
+ // value changes between sessions.  A floor of 0 gives window_ids' selection exactly (strata::kernels::window_start).
+-__global__ void window_ids_floor_kernel(int32_t* steps, int window, int32_t* ids, long long stride,
++__global__ void window_ids_floor_kernel(int32_t* steps, int window, int sink, int32_t* ids, long long stride,
+                                         const volatile int32_t* floor_cell) {
+     const int q = blockIdx.y;
+     int32_t* st = steps + q * 4;
+     const int n_kv = st[1];
+-    const int start = strata::kernels::window_start(n_kv, window, *floor_cell);
+-    const int width = n_kv - start;
++    const int fl = *floor_cell;
++    const int avail = n_kv > fl ? n_kv - fl : 0;
++    const int width = avail > window ? window : avail;
++    const int s = (avail > window && sink > 0 && sink < window) ? sink : 0;
++    const int tail_start = n_kv - (width - s);
+     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < width; j += gridDim.x * blockDim.x)
+-        ids[q * stride + j] = start + j;
++        ids[q * stride + j] = (j < s) ? (fl + j) : (tail_start + (j - s));
+     __syncthreads();
+     if (blockIdx.x == 0 && threadIdx.x == 0) st[3] = width;
+ }
+@@ -1202,7 +1216,7 @@ __global__ void window_ids_floor_kernel(int32_t* steps, int window, int32_t* ids
+ 
+ void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
+                       void* stream) {
+-    window_ids_floor_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride,
++    window_ids_floor_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, mtp_window_sink(), ids, (long long) ids_stride,
+                                                                                     floor_cell);
+     check("window_ids_floor");
+ }
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index d8fcd1e..bfd2335 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1050,7 +1050,7 @@ struct Options {
+     std::string window_hashes;
+     /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_rt.py); drafts come from it.
+     std::string mtp;
+-    int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
++    int64_t mtp_window = 4096;    ///< the draft layer attends to the last N cells (0 = every cell; default 4096 + 128 sinks)
+     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
+     /// pinned arena while the CPU computes the rest (verify windows).
+     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)

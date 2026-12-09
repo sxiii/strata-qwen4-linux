@@ -1,0 +1,980 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 19:50:13 +0100
+Subject: [PATCH 16/20] perf(hip): STRATA_OUT_QUANT_FUSE=1 (40x GDN+QSA->q8_1) and opt-in draft buckets / idle prefill borrow
+---
+ engine/include/strata/kernels/native_qsa.hpp  |   6 +
+ .../include/strata/kernels/verify_kernels.hpp |   4 +-
+ engine/src/core/verify.cpp                    |  49 ++-
+ engine/src/kernels/cuda/native_qsa.cu         |  60 ++++
+ engine/src/kernels/cuda/verify_kernels.cu     |  15 +-
+ engine/src/program/generate.cpp               | 178 ++++++++---
+ engine/tests/cuda/iter9_parity_test.cpp       | 281 ++++++++++++++++++
+ 7 files changed, 537 insertions(+), 56 deletions(-)
+ create mode 100644 engine/tests/cuda/iter9_parity_test.cpp
+
+diff --git a/engine/include/strata/kernels/native_qsa.hpp b/engine/include/strata/kernels/native_qsa.hpp
+index e789fa3..1b637ec 100644
+--- a/engine/include/strata/kernels/native_qsa.hpp
++++ b/engine/include/strata/kernels/native_qsa.hpp
+@@ -32,4 +32,10 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float*
+ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
+                            int n_head, int head_dim, void* stream);
+ 
++// Fused QSA output sigmoid gate + Q8_1 activation quantization (bitwise identical to
++// native_qsa_gate_apply + native_quantize_q8_1). `output` may be nullptr when no downstream
++// reader (e.g. LoRA) consumes attn32_. Requires head_dim divisible by 32.
++void native_qsa_gate_apply_quantize_q8_1(const float* attn, const float* q_full, float* output,
++                                         void* xq_out, int n_head, int head_dim, void* stream);
++
+ } // namespace strata::kernels
+diff --git a/engine/include/strata/kernels/verify_kernels.hpp b/engine/include/strata/kernels/verify_kernels.hpp
+index 8ddc27a..8216b4a 100644
+--- a/engine/include/strata/kernels/verify_kernels.hpp
++++ b/engine/include/strata/kernels/verify_kernels.hpp
+@@ -56,12 +56,14 @@ struct GdnGroups {
+     int first[kVerifyMaxT] = {};
+     int ntok[kVerifyMaxT] = {};
+     int n = 0;
++    int xq_base = 0;   // row index corresponding to xq_out[0] (tb)
+ };
+ /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
+ /// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
++/// `xq_out`: when non-null, also writes the q8_1 image of all output rows bitwise identical to native_quantize_q8_1.
+ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
+                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
+-                          void* stream);
++                          void* stream, void* xq_out = nullptr);
+ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 2f65c70..e63a340 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -329,6 +329,7 @@ inline bool route_window_on() {
+     return on;
+ }
+ inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
++inline bool g_out_quant_fuse() { static const bool on = [] { const char* v = std::getenv("STRATA_OUT_QUANT_FUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+ #ifdef STRATA_Q4_OPT
+ // qwen4-opt (alesha-pro/Strata 0d42d69f1a): on the q4_lite shape a STRATA_QFUSE one-token window self-commits like the others (#6583: it did not, and cost sm_86 partial-VRAM decode ~5%)
+ #define STRATA_QFUSE_BLOCKS_SELF_COMMIT() (g_qfuse() && !strata::core::q4_opt_enabled())
+@@ -2365,8 +2366,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err,
+                 }
+                 }
+                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
++                const bool gdn_out_q = g_qfuse() || g_out_quant_fuse();
+                 if (batch_rec_ && g_batch_gdn_groups && te - tb <= (int) strata::kernels::kVerifyMaxT) {
+                     strata::kernels::GdnGroups gg;
++                    gg.xq_base = tb;
+                     for (int t = tb; t < te;) {
+                         const int first = t;
+                         while (t < te && brow_[t] == brow_[first]) ++t;
+@@ -2378,7 +2381,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err,
+                         ++gg.n;
+                     }
+                     strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
+-                                                          y_, (int) HK, (int) HV, keep_rows, cs);
++                                                          y_, (int) HK, (int) HV, keep_rows, cs,
++                                                          gdn_out_q ? (void*) xq_ : nullptr);
+                 } else
+                 if (batch_rec_) {   // each slot's recurrence over its own proposed-token group
+                     for (int t = tb; t < te;) {
+@@ -2386,18 +2390,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err,
+                         while (t < te && brow_[t] == brow_[first]) ++t;
+                         SessionState& sx = slot_ss(first);
+                         float* stx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
++                        void* xq_slot = gdn_out_q ? (void*) ((uint8_t*) xq_ + (size_t) (first - tb) * (size_t) (ZV / 32) * 36) : nullptr;
+                         gdn_step_norm_multi(stx, hb + (size_t) first * C, (int) C, gate + (size_t) first * HV,
+                                             beta + (size_t) first * HV, z_ + (size_t) first * ZV,
+                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
+-                                            (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
++                                            (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0, xq_slot);
+                     }
+                 } else
+                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
++                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, gdn_out_q ? (void*) xq_ : nullptr);
+                 stamp(l, 6, grp);
+-                // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
+-                // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
+-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
++                // STRATA_QFUSE / STRATA_OUT_QUANT_FUSE: fused above for solo and batch (grouped & per-slot)
++                if (!gdn_out_q) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                 else il_ready = false;
+                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+ #ifdef STRATA_WITH_LOOP
+@@ -3035,18 +3039,31 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err,
+                 }
+                 stamp(l, 13, grp);
+                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+-                if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+-                                              (int) (n * NH), (int) HD, cs);
+-                else
+-                for (int t = tb; t < te; ++t) {
+-                    if (native_qsa_enabled())
+-                        native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
+-                                              (int) NH, (int) HD, cs);
++                const bool qsa_out_q = g_out_quant_fuse() && native_qsa_enabled() && (HD % 32 == 0);
++                if (qsa_out_q) {
++#ifdef STRATA_WITH_LOOP
++                    float* gate_fp32_out = has_qsa_l ? (attn32_ + tb * NH * HD) : nullptr;
++#else
++                    float* gate_fp32_out = nullptr;
++#endif
++                    native_qsa_gate_apply_quantize_q8_1(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD,
++                                                        gate_fp32_out, (void*) xq_, (int) (n * NH), (int) HD, cs);
++                    stamp(l, 14, grp);
++                    il_ready = false;
++                } else {
++                    if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
++                                                  (int) (n * NH), (int) HD, cs);
+                     else
+-                        qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
++                    for (int t = tb; t < te; ++t) {
++                        if (native_qsa_enabled())
++                            native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
++                                                  (int) NH, (int) HD, cs);
++                        else
++                            qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
++                    }
++                    stamp(l, 14, grp);
++                    quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                 }
+-                stamp(l, 14, grp);
+-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+ #ifdef STRATA_WITH_LOOP
+                 if (has_qsa_l)
+diff --git a/engine/src/kernels/cuda/native_qsa.cu b/engine/src/kernels/cuda/native_qsa.cu
+index 2e2e1e6..3dd9d43 100644
+--- a/engine/src/kernels/cuda/native_qsa.cu
++++ b/engine/src/kernels/cuda/native_qsa.cu
+@@ -22,7 +22,10 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ // SOFTWARE.
+ 
++#define STRATA_Q81_FASTMATH_DIV 1
+ #include "strata/kernels/native_qsa.hpp"
++#include "strata/kernels/q8_1_finite.hpp"
++#include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+ #include <atomic>
+ #include <cmath>
+@@ -100,6 +103,46 @@ __global__ void gate(const float* attn, const float* __restrict__ q_full, float*
+     const float sigmoid = 1.0f / (1.0f + expf(-raw));
+     output[i] = attn[i] * sigmoid;
+ }
++
++struct QsaQ81Block {
++    half2 ds;
++    int8_t qs[32];
++};
++static_assert(sizeof(QsaQ81Block) == 36);
++
++__launch_bounds__(256, 1)
++__global__ void gate_quantize_q8_1(const float* __restrict__ attn,
++                                   const float* __restrict__ q_full,
++                                   float* __restrict__ output,
++                                   QsaQ81Block* __restrict__ y,
++                                   int n_head, int head_dim) {
++#if defined(__HIPCC__)
++#pragma clang fp contract(off)
++#endif
++    const std::size_t i = std::size_t(blockIdx.x) * 256u + threadIdx.x;
++    const std::size_t count = std::size_t(n_head) * std::size_t(head_dim);
++    if (i >= count) return; // head_dim is a multiple of 32: only whole warps return.
++    const std::size_t head = i / std::size_t(head_dim), channel = i % std::size_t(head_dim);
++    const float raw = q_full[head * 2u * std::size_t(head_dim) + std::size_t(head_dim) + channel];
++    const float sigmoid = 1.0f / (1.0f + expf(-raw));
++#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
++    const float xi = __fmul_rn(attn[i], sigmoid);
++#else
++    const float xi = attn[i] * sigmoid;
++#endif
++    if (output != nullptr) output[i] = xi;
++    float amax = fabsf(xi), sum = xi;
++#pragma unroll
++    for (int offset = 16; offset > 0; offset >>= 1)
++        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, 32));
++#pragma unroll
++    for (int offset = 16; offset > 0; offset >>= 1)
++        sum += __shfl_xor_sync(0xffffffffu, sum, offset, 32);
++    const float d = q8_1_finite(q81_div(amax, 127.0f));
++    const int8_t q = q8_1_quant(xi, d, amax);
++    y[i / 32u].qs[i % 32u] = q;
++    if ((i & 31u) == 0u) y[i / 32u].ds = q8_1_ds(d, sum);
++}
+ std::size_t elements(int cols, int rows) {
+     if (cols <= 0 || rows <= 0 || std::uint64_t(cols) * rows > std::uint64_t(std::numeric_limits<int>::max()))
+         throw std::invalid_argument("native QSA requires positive bounded dimensions");
+@@ -164,4 +207,21 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
+     gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
+     check_launch();
+ }
++void native_qsa_gate_apply_quantize_q8_1(const float* attn, const float* q_full, float* output,
++                                         void* xq_out, int n_head, int head_dim, void* stream) {
++    if (head_dim % 32 != 0)
++        throw std::invalid_argument("native QSA fused gate+q8_1 requires head_dim divisible by 32");
++    const auto count = elements(head_dim, n_head);
++    const std::size_t xq_bytes = (count / 32u) * sizeof(QsaQ81Block);
++    if (!stream || !valid(attn, count * 4) || !valid(q_full, count * 8) || !valid(xq_out, xq_bytes) ||
++        (output != nullptr && (!valid(output, count * 4) || overlap(output, count * 4, q_full, count * 8) ||
++                               (attn != output && overlap(attn, count * 4, output, count * 4)) ||
++                               overlap(output, count * 4, xq_out, xq_bytes))) ||
++        overlap(attn, count * 4, q_full, count * 8) || overlap(attn, count * 4, xq_out, xq_bytes) ||
++        overlap(q_full, count * 8, xq_out, xq_bytes))
++        throw std::invalid_argument("native QSA fused gate+q8_1 requires valid disjoint buffers");
++    gate_quantize_q8_1<<<unsigned((count + 255u) / 256u), 256, 0, static_cast<cudaStream_t>(stream)>>>(
++        attn, q_full, output, static_cast<QsaQ81Block*>(xq_out), n_head, head_dim);
++    check_launch();
++}
+ } // namespace strata::kernels
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index 773cbd9..c765f36 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -362,6 +362,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
+         beta += (size_t) f * h_v;
+         z += (size_t) f * S * h_v;
+         y += (size_t) f * S * h_v;
++        if constexpr (Q) xq += (size_t) (f - grp.xq_base) * (size_t) (S * h_v / 32);
+         T = grp.ntok[gi];
+         n_keep = grp.keep[gi];
+     }
+@@ -1590,7 +1591,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
+ 
+ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
+                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
+-                          void* stream) {
++                          void* stream, void* xq_out) {
+     if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
+         std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
+         std::exit(1);
+@@ -1600,10 +1601,18 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
+             std::fprintf(stderr, "gdn_step_norm_groups: invalid group %d\n", i);
+             std::exit(1);
+         }
++    GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+     const dim3 g1((unsigned) h_v, (unsigned) groups.n), b1(S, RG);
+     // the kernel gdn_step_norm_multi picks for these calls: a window's rows (all outputs, no keep) or a commit of
+-    // one-row groups (keep, t_out_begin 0)
+-    if (commit)
++    // one-row groups (keep, t_out_begin 0), optionally fusing the output q8_1 quantization (STRATA_OUT_QUANT_FUSE)
++    if (xq != nullptr) {
++        if (commit)
++            gdn_step_norm_multi_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
++                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, xq, groups);
++        else
++            gdn_step_norm_multi_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
++                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, xq, groups);
++    } else if (commit)
+         gdn_step_norm_multi_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+             nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
+     else
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 65e42be..37092ed 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -7122,6 +7122,22 @@ int main(int argc, char** argv) {
+     // for buffers that cannot be priced exactly yet because the sessions do not exist.  `plan_lend` uses the
+     // exact `Prefill::bytes_needed` as soon as it can.
+     bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();   // (0.2.10: the auto cache sizing below can clear it, see AUTO NO-BORROW)
++    // Iter 9 STRATA_IDLE_PREFILL_BORROW=1 (opt-in, single-GPU --batch): keep owned small prompt buffers for busy reads
++    // (when >= 1 slot is decoding -> 0 expert evictions) and ALSO lay out a zero-extra-VRAM borrowed Prefill (sp_idle)
++    // over xcache's tail used STRICTLY ONLY when active_decoding_slots == 0, restoring 100% of lent slots before decode.
++    const bool idle_prefill_borrow = [] {
++        const char* v = std::getenv("STRATA_IDLE_PREFILL_BORROW");
++        return v != nullptr && std::atoi(v) != 0;
++    }() && o.serve && o.batch > 0 && !multi_gpu && stages.empty() && !o.prefill_head_alias && !o.expert_profile.empty();
++    const int64_t idle_borrow_req_chunk = o.prefill_chunk;
++    if (idle_prefill_borrow) {
++        pf_borrow = false;
++        const char* bc = std::getenv("STRATA_IDLE_PREFILL_BUSY_CHUNK");
++        if (bc != nullptr && bc[0] != '\0') {
++            const int64_t bcv = std::atoll(bc);
++            if (bcv >= 256 && bcv < o.prefill_chunk) o.prefill_chunk = bcv;
++        }
++    }
+     // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
+     // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
+     // here - without it a `--no-prefill-borrow` split filled the cards and the draft head no longer fit)
+@@ -12344,8 +12360,8 @@ int main(int argc, char** argv) {
+     }
+     if (o.resident_cpu_experts) {
+         int64_t lend_from = -1;
+-        if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {
+-            int64_t chunk = o.prefill_chunk;
++        if (o.prefill_chunk > 0 && (!o.no_prefill_borrow || idle_prefill_borrow) && d_res != nullptr && xcache.slots() > 0) {
++            int64_t chunk = idle_prefill_borrow ? idle_borrow_req_chunk : o.prefill_chunk;
+ #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
+             int64_t k = plan_lend(chunk);
+             region_chunk = region_today = chunk;
+@@ -13593,6 +13609,41 @@ int main(int argc, char** argv) {
+             return 1;
+         }
+         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
++        // Iter 9 STRATA_IDLE_PREFILL_BORROW=1: lay out a zero-extra-VRAM borrowed Prefill (sp_idle) over xcache's tail,
++        // used ONLY when active_decoding_slots() == 0; busy reads keep `sp` with zero expert evictions.
++        strata::prefill::Prefill sp_idle;
++        int64_t idle_borrow_chunk = 0;
++        if (idle_prefill_borrow && d_res != nullptr && xcache.slots() > 0 && pf_parts.empty()) {
++            pf_parts.push_back({&xcache, &ss, &sp_idle, -1, 0, g.n_layers, -1, -1, 0, {}});
++            int64_t best_c = 0;
++            for (int64_t c = idle_borrow_req_chunk; c >= 1024; c /= 2) {
++                if (c <= o.prefill_chunk) break;
++                const int64_t k = part_slots(pf_parts[0], c);
++                if (k > 0 && k + g_lend_keep <= xcache.slots()) { best_c = c; break; }
++            }
++            if (best_c > o.prefill_chunk) {
++                const int32_t idle_first = (int32_t) (xcache.slots() - part_slots(pf_parts[0], best_c));
++                void* idle_b = xcache.device_slot(idle_first);
++                const uint64_t idle_bb = part_bytes(pf_parts[0], idle_first);
++                if (share_pool) sp_idle.set_cpu_pool(&pool);
++                if (sp_idle.init(wt, g, ss, prefill_src, &xcache, host_res.data(), best_c, main_cs, err,
++                                 idle_b, idle_bb, false)) {
++                    pf_parts[0].first = pf_parts[0].first_now = idle_first;
++                    idle_borrow_chunk = best_c;
++                    std::fprintf(stderr, "strata serve: STRATA_IDLE_PREFILL_BORROW=1: idle prompts borrow %lld slots "
++                                         "(%.2f GiB, chunk %lld tokens); busy prompts use owned buffers (chunk %lld tokens, 0 slots lent)\n",
++                                 (long long) (xcache.slots() - idle_first), (double) idle_bb / (1024.0 * 1024.0 * 1024.0),
++                                 (long long) idle_borrow_chunk, (long long) o.prefill_chunk);
++                } else {
++                    std::fprintf(stderr, "strata serve: STRATA_IDLE_PREFILL_BORROW=1: idle path init declined (%s); "
++                                         "using owned buffers only\n", err.c_str());
++                    err.clear();
++                    pf_parts.clear();
++                }
++            } else {
++                pf_parts.clear();
++            }
++        }
+         // The peer's streaming and a split's helpers live INSIDE the layout (`set_peer` / `set_stage_helper` build
+         // them in the path's own Impl), so a path that is laid out again - the prompt room, below - has to be armed
+         // again.  Both calls start by dropping what they built before, and both leave `err` clear on a decline.
+@@ -14113,7 +14164,9 @@ int main(int argc, char** argv) {
+             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
+             else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1) ||
+                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
+-                     !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not))) {
++                     !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not)
++                                 : (sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not) &&
++                                    (idle_borrow_chunk <= 0 || sp_idle.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not))))) {
+                 if (why_not.empty()) why_not = "the drafter could not be set up";
+             }
+             if (!why_not.empty()) {
+@@ -14127,7 +14180,10 @@ int main(int argc, char** argv) {
+                 if (o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;   // the MTP drafts with its own window, not DFlash2's
+             } else {
+                 if (multi_gpu) df2_stage_prompt_taps_install();
+-                else sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
++                else {
++                    sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
++                    if (idle_borrow_chunk > 0) sp_idle.on_taps = sp.on_taps;
++                }
+                 std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, graphs captured in %.0f ms); windows up to %d tokens; %s%s\n",
+                              o.draft_model.c_str(), df2.ms_capture, o.spec, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback",
+                              df2_chain ? (std::string("; layer split: the drafter is on CUDA") + std::to_string(df2.device()) + " (" + (df2_on_last ? "last" : "first") +
+@@ -15424,6 +15480,7 @@ int main(int argc, char** argv) {
+             }
+             return true;
+         };
++        if (idle_borrow_chunk > 0) sp_idle.on_chunk = sp.on_chunk;
+         if (multi_gpu) {   // the batched prompt is reported by its last stage (the drafter's rows are there)
+             stages.back()->sp.on_chunk = std::move(sp.on_chunk);
+             sp.on_chunk = nullptr;
+@@ -16614,6 +16671,7 @@ int main(int argc, char** argv) {
+             return true;
+         };
+         sp.should_stop = [&] { return stop_req.load(); };
++        if (idle_borrow_chunk > 0) sp_idle.should_stop = sp.should_stop;
+ #if defined(STRATA_USE_HIP) && defined(__linux__)
+         kfdq_exit::g_stop.store(&stop_req);   // EXIT (kfd_quiet.hpp): a signal ends the running request like STOP (nothing without the handler)
+ #endif
+@@ -16635,6 +16693,7 @@ int main(int argc, char** argv) {
+                 for (int64_t i = 0; i < n; ++i)
+                     if (ids[i] >= 0 && ids[i] < g.n_expert) sd[ids[i]] += per;
+             };
++            if (idle_borrow_chunk > 0) sp_idle.on_routes = sp.on_routes;
+         }
+         // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
+         const bool trace = std::getenv("STRATA_TRACE") != nullptr;
+@@ -17402,6 +17461,17 @@ int main(int argc, char** argv) {
+         const double df2_conf = [&] { const char* e = std::getenv("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf > 0.0 ? o.draft_conf : 0.35); }();
+         const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
+         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
++        // Iter 9 STRATA_BATCH_DRAFT_BUCKETS=0|1|2 (default 0 = off):
++        //   1 = Uniform Fixed: uniform floor(win_cap / nact) rows/slot (no df2_conf truncation -> <= 2^B - 1 shapes)
++        //   2 = 2-Bucket {1, floor(win_cap / nact)}: full bucket if dprob[0] >= df2_conf, else 1 row (-> <= 26 shapes for B=3)
++        // Both modes also enforce canonical ascending active-slot ordering (0 < 1 < 2 < ...) when all active slots fit in win_cap.
++        const int batch_draft_buckets = [] {
++            const char* e = std::getenv("STRATA_BATCH_DRAFT_BUCKETS");
++            return e != nullptr && e[0] != '\0' ? std::clamp(std::atoi(e), 0, 2) : 0;
++        }();
++        if (batch_df2 && batch_draft_buckets > 0)
++            std::fprintf(stderr, "strata batch: STRATA_BATCH_DRAFT_BUCKETS=%d (%s, canonical slot order on)\n",
++                         batch_draft_buckets, batch_draft_buckets == 1 ? "uniform fixed" : "2-bucket {1, full}");
+         // timing of the batch windows since the slots were last all idle (one stderr line then)
+         double bt_run = 0, bt_commit = 0, bt_emit = 0;
+         double bt_wait0 = 0, bt_pool0 = 0;
+@@ -17732,12 +17802,19 @@ int main(int argc, char** argv) {
+                 const int spare = std::max(0, win_cap - nact);
+                 for (int k = 0; k < nact && nact > 0; ++k) {
+                     const BSlot& q = bs[(size_t) act_ids[k]];
+-                    int want = spare / nact + (k < spare % nact ? 1 : 0);
++                    int want = (batch_draft_buckets > 0)
++                                   ? std::max(0, (win_cap / nact) - 1)
++                                   : (spare / nact + (k < spare % nact ? 1 : 0));
+                     want = std::min(want, (int) strata::core::Dflash2Drafter::kDrafts);
+                     want = std::min<int>(want, (int) std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1));
+                     want = std::min<int>(want, (int) std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
+                     want = std::min(want, df2_cap);
+-                    if (q.draft_ready && df2_conf > 0.0) {   // a draft row is worth its cost where the chain so far is likely: the product of the selector's probabilities
++                    if (batch_draft_buckets == 1) {
++                        // Uniform fixed bucket: skip df2_conf truncation so all active slots hold uniform rows -> <= 2^B - 1 shapes.
++                    } else if (batch_draft_buckets == 2) {
++                        // 2-bucket {1, full}: if draft 0 passes df2_conf keep full bucket, else emit 0 drafts (1 row) -> <= 26 shapes for B=3.
++                        if (q.draft_ready && df2_conf > 0.0 && want > 0 && (double) q.dprob[0] < df2_conf) want = 0;
++                    } else if (q.draft_ready && df2_conf > 0.0) {   // a draft row is worth its cost where the chain so far is likely: the product of the selector's probabilities
+                         double chain = 1.0;
+                         int keep_n = 0;
+                         while (keep_n < want && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
+@@ -17772,8 +17849,19 @@ int main(int argc, char** argv) {
+                 }
+ #endif
+             }
++            bool canonical_order = false;
++            if (batch_draft_buckets > 0) {
++                int total_rows = 0;
++                for (size_t b = 0; b < bs.size(); ++b) {
++                    if (!bs[b].active) continue;
++                    const int extra = batch_df2 ? (b < (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
++                    total_rows += 1 + extra;
++                }
++                canonical_order = (total_rows <= win_cap);
++            }
++            const size_t start_slot = canonical_order ? 0 : next_slot;
+             for (size_t offset = 0; offset < bs.size(); ++offset) {
+-                const int b = (int) ((next_slot + offset) % bs.size());
++                const int b = (int) ((start_slot + offset) % bs.size());
+                 if (!bs[(size_t) b].active) continue;
+                 const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
+                 if (S + 1 + extra > win_cap) break;
+@@ -17796,7 +17884,7 @@ int main(int argc, char** argv) {
+                     ++S;
+                 }
+             }
+-            if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
++            if (batch_mtp && A > 0 && !canonical_order) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+             if (S == 0) return true;
+             const bool was_busy = strata::core::progress().busy.load();
+             strata::core::progress().busy.store(true);
+@@ -19758,6 +19846,7 @@ int main(int argc, char** argv) {
+                 mrope_identity = !geni;
+             }
+             sp.embd_rows = geni ? row_ptr.data() : nullptr;
++            if (idle_borrow_chunk > 0) sp_idle.embd_rows = sp.embd_rows;
+             bool bad = false;
+             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
+             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
+@@ -20897,7 +20986,10 @@ int main(int argc, char** argv) {
+                                          "from a session file, or its log was evicted): it drafts poorly for the first rounds (the answers are the same)\n",
+                                  (long long) std::max<int64_t>(df2.last_missing, 1));
+                 if (multi_gpu) df2_stage_prompt_taps_begin(std::max<int64_t>(0, n - 2047));
+-                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap_block);
++                else {
++                    sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap_block);
++                    if (idle_borrow_chunk > 0) sp_idle.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap_block);
++                }
+             }
+ #endif
+             const int64_t read_from = reread_to > 0 ? 0 : resume;
+@@ -21306,20 +21398,21 @@ int main(int argc, char** argv) {
+                 const auto t_ln = Clock::now();
+                 // what this segment needs, capped by the configured chunk: a request lends only what its own
+                 // prompt needs, so a large chunk costs a short prompt nothing
++                const int64_t lend_cap = idle_borrow_chunk > 0 ? idle_borrow_chunk : o.prefill_chunk;
+ #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
+                 // one GPU: equal chunks (equal_cut_rule.hpp), unless their loan would take more slots than today's cut
+                 const bool eq_one_gpu = pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
+                                         !o.prefill_head_alias && o.batch <= 1;
+-                int64_t want_full = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, eq_one_gpu));
++                int64_t want_full = loan_chunk(tokens, planned_chunk(tokens, lend_cap, pf_plan_chunk, eq_one_gpu));
+                 // the equal chunk that kEqualMinChunk turned down (equal_cut_rule.hpp declined_equal; 0: none): kept below
+                 // when today's cut, handed back for it, cannot be lent but the equal cut can (keep_equal)
+                 int64_t pf_declined_eq = 0;
+                 if (eq_one_gpu && equal_cut_one == strata::prefill::equal_cut::Cut::equal &&
+-                    (pf_plan_chunk <= 0 || pf_plan_chunk >= o.prefill_chunk))
+-                    pf_declined_eq = strata::prefill::equal_cut::declined_equal(tokens, o.prefill_chunk,
++                    (pf_plan_chunk <= 0 || pf_plan_chunk >= lend_cap))
++                    pf_declined_eq = strata::prefill::equal_cut::declined_equal(tokens, lend_cap,
+                                                                                 strata::prefill::Prefill::stream_all_min_tokens());
+                 if (eq_one_gpu) {
+-                    const int64_t want_today = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, false));
++                    const int64_t want_today = loan_chunk(tokens, planned_chunk(tokens, lend_cap, pf_plan_chunk, false));
+                     if (want_full != want_today && pf_parts[0].first >= 0) {
+                         const int64_t floor_eq = strata::prefill::Prefill::stream_all_min_tokens();
+                         auto tail_eq = [&](int64_t w) -> int64_t {
+@@ -21335,14 +21428,14 @@ int main(int argc, char** argv) {
+                     }
+                 }
+ #else
+-                const int64_t want_full = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk));
++                const int64_t want_full = loan_chunk(tokens, planned_chunk(tokens, lend_cap, pf_plan_chunk));
+ #endif
+                 // #340: a short enough request reads in the stages' own S-token chunks (nothing lent)
+-                const int64_t want_seg = o.prefill_head_alias ? o.prefill_chunk
++                const int64_t want_seg = o.prefill_head_alias ? lend_cap
+                                        : split_small > 0 && tokens <= split_small_max ? std::min(want_full, split_small)
+                                                                                      : want_full;
+                 // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
+-                const int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
++                const int64_t want = exact > 0 ? std::min(exact, lend_cap) : want_seg;
+                 if (want <= 0) {
+                     e = "prefill: cannot lend buffers for an empty request segment";
+                     return false;
+@@ -21495,6 +21588,7 @@ int main(int argc, char** argv) {
+                     std::fprintf(stderr, "strata batch: CPU share for this read: %s (%d slot(s) decoding)\n", busy > 0 ? "off" : "on", busy);
+                 }
+             };
++            strata::prefill::Prefill* sp_active = &sp;
+             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
+                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
+                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
+@@ -21506,7 +21600,7 @@ int main(int argc, char** argv) {
+                         using strata::prefill::Prefill;
+                         const ConvCheckpoint::PromptPlan& rp = resume_plan;
+                         if (b0 == resume_plan_end && rp.from >= 0 && rp.from <= a0 && (a0 - rp.from) % rp.chunk == 0 &&
+-                            rp.chunk <= sp.chunk() && Prefill::pipe_key(rp.pipe) == Prefill::pipe_key(Prefill::pipe_setting())) {
++                            rp.chunk <= sp_active->chunk() && Prefill::pipe_key(rp.pipe) == Prefill::pipe_key(Prefill::pipe_setting())) {
+                             plan = rp;
+                         } else {
+                             std::fprintf(stderr, "strata prefill: the read going on at %lld is not the segment "
+@@ -21516,7 +21610,7 @@ int main(int argc, char** argv) {
+                         resume_plan = {};   // the first segment only
+                     }
+                     if (plan.chunk <= 0) {
+-                        const int64_t c = sp.plan_chunk(b0 - a0);
++                        const int64_t c = sp_active->plan_chunk(b0 - a0);
+                         if (c > 0) {
+                             plan.chunk = c;
+                             plan.from = a0;
+@@ -21524,8 +21618,8 @@ int main(int argc, char** argv) {
+                             plan.lend = seg_lend;
+                             plan.pipe = strata::prefill::Prefill::pipe_setting();
+                             plan.single = b0 - a0 <= c;
+-                            plan.chunked = c < std::min(b0 - a0, sp.chunk());
+-                            if (plan.chunked) strata::prefill::Prefill::log_plan(b0 - a0, c, sp.stage_count());
++                            plan.chunked = c < std::min(b0 - a0, sp_active->chunk());
++                            if (plan.chunked) strata::prefill::Prefill::log_plan(b0 - a0, c, sp_active->stage_count());
+                         }
+                     }
+                 }
+@@ -21533,7 +21627,7 @@ int main(int argc, char** argv) {
+                 const bool plan_single = planned && plan.single;
+                 if (b0 - a0 > req_chunk_len) {
+                     req_chunk_len = b0 - a0;
+-                    req_chunk = planned ? std::min(plan.chunk, b0 - a0) : std::min(sp.chunk(), b0 - a0);
++                    req_chunk = planned ? std::min(plan.chunk, b0 - a0) : std::min(sp_active->chunk(), b0 - a0);
+                 }
+                 seg_plan = plan;   // the checkpoints taken inside it keep it; cleared when the segment is done
+                 struct SegPlanScope {
+@@ -21569,12 +21663,12 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_WITH_LOOP
+                     if (segs.size() < 2) {
+                         if (req_la.loaded())
+-                            sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
++                            sp_active->set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
+                                                 think_before(lead.pos0));
+-                        return sp.run(lead.tokens, lead.n, lead.pos0, ce);
++                        return sp_active->run(lead.tokens, lead.n, lead.pos0, ce);
+                     }
+ #else
+-                    if (segs.size() < 2) return sp.run(lead.tokens, lead.n, lead.pos0, ce);
++                    if (segs.size() < 2) return sp_active->run(lead.tokens, lead.n, lead.pos0, ce);
+ #endif
+                     for (const CoReq* c : used) {
+                         park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
+@@ -21589,16 +21683,16 @@ int main(int argc, char** argv) {
+                     std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
+                                  used.size(), (long long) lead.n);
+                     std::fflush(stderr);
+-                    if (!sp.run_multi(segs, ce)) {
++                    if (!sp_active->run_multi(segs, ce)) {
+                         if (ce.rfind("prefill: multi-prompt read declined", 0) == 0) {   // nothing was read: the usual run
+                             std::fprintf(stderr, "strata batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
+                             ce.clear();
+ #ifdef STRATA_WITH_LOOP
+                             if (req_la.loaded())
+-                                sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
++                                sp_active->set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
+                                                     think_before(lead.pos0));
+ #endif
+-                            return sp.run(lead.tokens, lead.n, lead.pos0, ce);
++                            return sp_active->run(lead.tokens, lead.n, lead.pos0, ce);
+                         }
+                         return false;
+                     }
+@@ -21618,7 +21712,7 @@ int main(int argc, char** argv) {
+                 };
+                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
+                 auto run = [&](int64_t q, int64_t r) -> bool {
+-                    if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
++                    if (planned) sp_active->force_chunk(plan.chunk, plan_single, plan.chunked);
+                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
+                     bool run_ok;
+                     if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty()) {
+@@ -21627,14 +21721,14 @@ int main(int argc, char** argv) {
+                     } else {
+ #ifdef STRATA_WITH_LOOP
+                         if (req_la.loaded())
+-                            sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
++                            sp_active->set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
+                                                 think_before(q));
+ #endif
+-                        run_ok = sp.run(ids.data() + q, r - q, q, e);
++                        run_ok = sp_active->run(ids.data() + q, r - q, q, e);
+                     }
+-                    if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
+-                        kva_floors.note(ids.data(), sp.kva_floor());
+-                        if (use_mtp && mtp.cell_floor_enabled()) mtp.set_cell_floor(sp.kva_floor());
++                    if (run_ok && q == 0 && sp_active->kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
++                        kva_floors.note(ids.data(), sp_active->kva_floor());
++                        if (use_mtp && mtp.cell_floor_enabled()) mtp.set_cell_floor(sp_active->kva_floor());
+                     }
+                     return run_ok;
+                 };
+@@ -21713,8 +21807,8 @@ int main(int argc, char** argv) {
+                 }();
+                 // a piece's chunk: the buffers' chunk, or with a plan as many whole planned chunks as that holds (the
+                 // stages still pipeline inside a piece, and every piece starts on the plan's grid)
+-                const int64_t C = planned ? std::max<int64_t>(1, sp.chunk() / plan.chunk) * plan.chunk
+-                                          : std::max<int64_t>(sp.chunk(), 1);
++                const int64_t C = planned ? std::max<int64_t>(1, sp_active->chunk() / plan.chunk) * plan.chunk
++                                          : std::max<int64_t>(sp_active->chunk(), 1);
+                 const int64_t C_read = planned ? plan.chunk : C;   // what the yield test calls a chunk
+                 // BYIELD <ys> with the read stopped at q (nothing in flight): the part read waits in slot ys and the
+                 // read ends with e = "yield" (true); false when it cannot give way there (the read goes on).  Only
+@@ -22301,6 +22395,13 @@ int main(int argc, char** argv) {
+                 if (mt < 2) return -1;
+                 return std::max(a0, n - mt);
+             };
++            auto active_decoding_slots = [&]() -> int {
++                int c = 0;
++                for (const BSlot& b : bs) if (b.active) ++c;
++                return c;
++            };
++            const bool use_idle_borrow = idle_borrow_chunk > 0 && !pf_parts.empty() && active_decoding_slots() == 0;
++            sp_active = use_idle_borrow ? &sp_idle : &sp;
+             for (const int64_t to : cuts) {
+                 if (to <= at) continue;
+                 err.clear();
+@@ -22313,7 +22414,7 @@ int main(int argc, char** argv) {
+                 // another, and the loan decides which experts are read in place: bits)
+                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
+                                               ? resume_plan.lend : 0;
+-                if (!win && !lend(to - at, err, plan_lend)) {
++                if (!win && (!idle_prefill_borrow || use_idle_borrow) && !lend(to - at, err, plan_lend)) {
+                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                     return 1;
+                 }
+@@ -22379,6 +22480,11 @@ int main(int argc, char** argv) {
+                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                 return 1;
+             }
++            sp_active = &sp;
++            if (use_idle_borrow && !pf_parts.empty() && !pf_parts[0].lent.empty()) {
++                std::printf("ERR STRATA_IDLE_PREFILL_BORROW invariant violated: lent slots remained after refill\n");
++                return 1;
++            }
+             if (mtp_room_open && room_close("prompt done") != 0) return 1;
+             if (head_restore() != 0) return 1;
+             tr("prompt done (slots refilled)");
+diff --git a/engine/tests/cuda/iter9_parity_test.cpp b/engine/tests/cuda/iter9_parity_test.cpp
+new file mode 100644
+index 0000000..2c03c83
+--- /dev/null
++++ b/engine/tests/cuda/iter9_parity_test.cpp
+@@ -0,0 +1,281 @@
++// tests/cuda/iter9_parity_test.cpp - Standalone <50 ms STRICT BITWISE-EXACT (bit_diff == 0) HIP parity tests
++// for Iter 9 Track 2 Item 3 (STRATA_OUT_QUANT_FUSE=1: 30x GDN out_norm/groups+q8_1 & 10x QSA gate_apply+q8_1):
++//   1. gdn_step_norm_groups(..., xq_out) vs gdn_step_norm_groups(..., nullptr) + native_quantize_q8_1
++//      (1..3 slot groups, T=1..16, commit=false/true, xq_base=0 and >0) -> bit_diff == 0!
++//   2. gdn_step_norm_multi(..., xq_out) vs gdn_step_norm_multi(..., nullptr) + native_quantize_q8_1
++//      (solo split & non-split paths, T=1,2,4,8) -> bit_diff == 0!
++//   3. native_qsa_gate_apply_quantize_q8_1 vs native_qsa_gate_apply + native_quantize_q8_1
++//      (head_dim=256, n_head=16*T, T=1,2,4,8,12,16, output!=nullptr & output==nullptr) -> bit_diff == 0!
++#include "strata/kernels/native_mmvq.hpp"
++#include "strata/kernels/native_qsa.hpp"
++#include "strata/kernels/verify_kernels.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++namespace {
++
++void ck(cudaError_t e, const char* w) {
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "iter9_parity_test: %s: %s\n", w, cudaGetErrorString(e));
++        std::exit(1);
++    }
++}
++
++void test_gdn_groups_quant(const std::vector<int>& group_lens, int xq_base, bool commit, cudaStream_t s) {
++    // Qwen4-35B-A3B GDN geometry: S=128, h_k=16, h_v=32 -> value_dim=4096, conv_channels=128*(16+16+32)=8192
++    const int S = 128;
++    const int h_k = 16;
++    const int h_v = 32;
++    const int C = S * (2 * h_k + h_v);
++    const int ZV = S * h_v;
++    const int n_grp = (int) group_lens.size();
++    int total_t = xq_base;
++    for (int l : group_lens) total_t += l;
++    const int active_t = total_t - xq_base;
++    const size_t state_floats = (size_t) S * h_v * S;
++    const size_t xq_bytes = strata::kernels::native_q8_1_bytes(ZV, active_t);
++
++    std::mt19937 rng(9100u + (uint32_t) total_t * 17u + (uint32_t) xq_base * 31u + (commit ? 1u : 0u));
++    std::normal_distribution<float> nd(0.0f, 0.5f);
++    std::vector<float> h_state((size_t) n_grp * state_floats);
++    std::vector<float> h_h((size_t) total_t * C);
++    std::vector<float> h_gate((size_t) total_t * h_v);
++    std::vector<float> h_beta((size_t) total_t * h_v);
++    std::vector<float> h_z((size_t) total_t * ZV);
++    std::vector<float> h_gamma((size_t) S);
++    for (float& v : h_state) v = 0.05f * nd(rng);
++    for (float& v : h_h) v = nd(rng);
++    for (float& v : h_gate) v = -0.3f - std::fabs(nd(rng));
++    for (float& v : h_beta) v = 0.1f + 0.4f * std::min(1.0f, std::fabs(nd(rng)));
++    for (float& v : h_z) v = nd(rng);
++    for (float& v : h_gamma) v = 0.5f + 0.5f * nd(rng);
++
++    float *d_st_ref = nullptr, *d_st_f = nullptr, *d_h = nullptr, *d_gate = nullptr, *d_beta = nullptr;
++    float *d_z = nullptr, *d_gamma = nullptr, *d_y_ref = nullptr, *d_y_f = nullptr;
++    int32_t* d_keep = nullptr;
++    uint8_t *d_xq_ref = nullptr, *d_xq_f = nullptr;
++    ck(cudaMalloc(&d_st_ref, h_state.size() * sizeof(float)), "malloc st_ref");
++    ck(cudaMalloc(&d_st_f, h_state.size() * sizeof(float)), "malloc st_f");
++    ck(cudaMalloc(&d_h, h_h.size() * sizeof(float)), "malloc h");
++    ck(cudaMalloc(&d_gate, h_gate.size() * sizeof(float)), "malloc gate");
++    ck(cudaMalloc(&d_beta, h_beta.size() * sizeof(float)), "malloc beta");
++    ck(cudaMalloc(&d_z, h_z.size() * sizeof(float)), "malloc z");
++    ck(cudaMalloc(&d_gamma, h_gamma.size() * sizeof(float)), "malloc gamma");
++    ck(cudaMalloc(&d_y_ref, (size_t) total_t * ZV * sizeof(float)), "malloc y_ref");
++    ck(cudaMalloc(&d_y_f, (size_t) total_t * ZV * sizeof(float)), "malloc y_f");
++    ck(cudaMalloc(&d_keep, (size_t) n_grp * sizeof(int32_t)), "malloc keep");
++    ck(cudaMalloc(&d_xq_ref, xq_bytes), "malloc xq_ref");
++    ck(cudaMalloc(&d_xq_f, xq_bytes), "malloc xq_f");
++
++    ck(cudaMemcpy(d_st_ref, h_state.data(), h_state.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D st_ref");
++    ck(cudaMemcpy(d_st_f, h_state.data(), h_state.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D st_f");
++    ck(cudaMemcpy(d_h, h_h.data(), h_h.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D h");
++    ck(cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D gate");
++    ck(cudaMemcpy(d_beta, h_beta.data(), h_beta.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D beta");
++    ck(cudaMemcpy(d_z, h_z.data(), h_z.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D z");
++    ck(cudaMemcpy(d_gamma, h_gamma.data(), h_gamma.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D gamma");
++    std::vector<int32_t> h_keep(n_grp, 1);
++    ck(cudaMemcpy(d_keep, h_keep.data(), h_keep.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "H2D keep");
++    ck(cudaMemsetAsync(d_y_ref, 0, (size_t) total_t * ZV * sizeof(float), s), "zero y_ref");
++    ck(cudaMemsetAsync(d_y_f, 0, (size_t) total_t * ZV * sizeof(float), s), "zero y_f");
++    ck(cudaMemsetAsync(d_xq_ref, 0x5a, xq_bytes, s), "fill xq_ref");
++    ck(cudaMemsetAsync(d_xq_f, 0xa5, xq_bytes, s), "fill xq_f");
++
++    strata::kernels::GdnGroups gg_ref{}, gg_f{};
++    gg_ref.xq_base = xq_base;
++    gg_f.xq_base = xq_base;
++    int pos = xq_base;
++    for (int i = 0; i < n_grp; ++i) {
++        gg_ref.state[i] = d_st_ref + (size_t) i * state_floats;
++        gg_f.state[i] = d_st_f + (size_t) i * state_floats;
++        gg_ref.first[i] = gg_f.first[i] = pos;
++        gg_ref.ntok[i] = gg_f.ntok[i] = group_lens[i];
++        gg_ref.keep[i] = gg_f.keep[i] = commit ? (d_keep + i) : nullptr;
++        pos += group_lens[i];
++    }
++    gg_ref.n = gg_f.n = n_grp;
++
++    const float eps = 1e-6f;
++    strata::kernels::gdn_step_norm_groups(gg_ref, d_h, C, d_gate, d_beta, d_z, d_gamma, eps, d_y_ref, h_k, h_v, commit, s, nullptr);
++    strata::kernels::native_quantize_q8_1(d_y_ref + (size_t) xq_base * ZV, d_xq_ref, ZV, active_t, s);
++    strata::kernels::gdn_step_norm_groups(gg_f, d_h, C, d_gate, d_beta, d_z, d_gamma, eps, d_y_f, h_k, h_v, commit, s, d_xq_f);
++    ck(cudaStreamSynchronize(s), "sync gdn_groups");
++
++    std::vector<uint8_t> xr(xq_bytes), xf(xq_bytes);
++    ck(cudaMemcpy(xr.data(), d_xq_ref, xq_bytes, cudaMemcpyDeviceToHost), "D2H xr");
++    ck(cudaMemcpy(xf.data(), d_xq_f, xq_bytes, cudaMemcpyDeviceToHost), "D2H xf");
++
++    size_t byte_diff = 0;
++    for (size_t i = 0; i < xq_bytes; ++i)
++        if (xr[i] != xf[i]) ++byte_diff;
++    std::printf("[PASS-CHECK] gdn_step_norm_groups n_grp=%d active_t=%d xq_base=%d commit=%d: byte_diff=%zu/%zu\n",
++                n_grp, active_t, xq_base, (int) commit, byte_diff, xq_bytes);
++    if (byte_diff != 0) {
++        std::fprintf(stderr, "FAIL gdn_step_norm_groups: byte_diff=%zu\n", byte_diff);
++        std::exit(1);
++    }
++
++    cudaFree(d_st_ref); cudaFree(d_st_f); cudaFree(d_h); cudaFree(d_gate); cudaFree(d_beta);
++    cudaFree(d_z); cudaFree(d_gamma); cudaFree(d_y_ref); cudaFree(d_y_f); cudaFree(d_keep);
++    cudaFree(d_xq_ref); cudaFree(d_xq_f);
++}
++
++void test_gdn_solo_multi_quant(int n_tok, cudaStream_t s) {
++    const int S = 128, h_k = 16, h_v = 32;
++    const int C = S * (2 * h_k + h_v), ZV = S * h_v;
++    const size_t state_floats = (size_t) S * h_v * S;
++    const size_t xq_bytes = strata::kernels::native_q8_1_bytes(ZV, n_tok);
++
++    std::mt19937 rng(9300u + (uint32_t) n_tok);
++    std::normal_distribution<float> nd(0.0f, 0.5f);
++    std::vector<float> h_state(state_floats), h_h((size_t) n_tok * C), h_gate((size_t) n_tok * h_v),
++        h_beta((size_t) n_tok * h_v), h_z((size_t) n_tok * ZV), h_gamma((size_t) S);
++    for (float& v : h_state) v = 0.05f * nd(rng);
++    for (float& v : h_h) v = nd(rng);
++    for (float& v : h_gate) v = -0.3f - std::fabs(nd(rng));
++    for (float& v : h_beta) v = 0.1f + 0.4f * std::min(1.0f, std::fabs(nd(rng)));
++    for (float& v : h_z) v = nd(rng);
++    for (float& v : h_gamma) v = 0.5f + 0.5f * nd(rng);
++
++    float *d_st = nullptr, *d_h = nullptr, *d_gate = nullptr, *d_beta = nullptr, *d_z = nullptr,
++          *d_gamma = nullptr, *d_y_ref = nullptr, *d_y_f = nullptr;
++    uint8_t *d_xq_ref = nullptr, *d_xq_f = nullptr;
++    ck(cudaMalloc(&d_st, state_floats * sizeof(float)), "malloc solo st");
++    ck(cudaMalloc(&d_h, h_h.size() * sizeof(float)), "malloc solo h");
++    ck(cudaMalloc(&d_gate, h_gate.size() * sizeof(float)), "malloc solo gate");
++    ck(cudaMalloc(&d_beta, h_beta.size() * sizeof(float)), "malloc solo beta");
++    ck(cudaMalloc(&d_z, h_z.size() * sizeof(float)), "malloc solo z");
++    ck(cudaMalloc(&d_gamma, h_gamma.size() * sizeof(float)), "malloc solo gamma");
++    ck(cudaMalloc(&d_y_ref, (size_t) n_tok * ZV * sizeof(float)), "malloc solo y_ref");
++    ck(cudaMalloc(&d_y_f, (size_t) n_tok * ZV * sizeof(float)), "malloc solo y_f");
++    ck(cudaMalloc(&d_xq_ref, xq_bytes), "malloc solo xq_ref");
++    ck(cudaMalloc(&d_xq_f, xq_bytes), "malloc solo xq_f");
++
++    ck(cudaMemcpy(d_st, h_state.data(), state_floats * sizeof(float), cudaMemcpyHostToDevice), "H2D solo st");
++    ck(cudaMemcpy(d_h, h_h.data(), h_h.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D solo h");
++    ck(cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D solo gate");
++    ck(cudaMemcpy(d_beta, h_beta.data(), h_beta.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D solo beta");
++    ck(cudaMemcpy(d_z, h_z.data(), h_z.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D solo z");
++    ck(cudaMemcpy(d_gamma, h_gamma.data(), h_gamma.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D solo gamma");
++    ck(cudaMemsetAsync(d_xq_ref, 0x5a, xq_bytes, s), "fill solo xr");
++    ck(cudaMemsetAsync(d_xq_f, 0xa5, xq_bytes, s), "fill solo xf");
++
++    const float eps = 1e-6f;
++    strata::kernels::gdn_step_norm_multi(d_st, d_h, C, d_gate, d_beta, d_z, d_gamma, eps, d_y_ref, h_k, h_v, n_tok, nullptr, s, 0, nullptr);
++    strata::kernels::native_quantize_q8_1(d_y_ref, d_xq_ref, ZV, n_tok, s);
++    strata::kernels::gdn_step_norm_multi(d_st, d_h, C, d_gate, d_beta, d_z, d_gamma, eps, d_y_f, h_k, h_v, n_tok, nullptr, s, 0, d_xq_f);
++    ck(cudaStreamSynchronize(s), "sync gdn_solo");
++
++    std::vector<uint8_t> xr(xq_bytes), xf(xq_bytes);
++    ck(cudaMemcpy(xr.data(), d_xq_ref, xq_bytes, cudaMemcpyDeviceToHost), "D2H solo xr");
++    ck(cudaMemcpy(xf.data(), d_xq_f, xq_bytes, cudaMemcpyDeviceToHost), "D2H solo xf");
++
++    size_t byte_diff = 0;
++    for (size_t i = 0; i < xq_bytes; ++i)
++        if (xr[i] != xf[i]) ++byte_diff;
++    std::printf("[PASS-CHECK] gdn_step_norm_multi T=%d: byte_diff=%zu/%zu\n", n_tok, byte_diff, xq_bytes);
++    if (byte_diff != 0) {
++        std::fprintf(stderr, "FAIL gdn_step_norm_multi T=%d: byte_diff=%zu\n", n_tok, byte_diff);
++        std::exit(1);
++    }
++
++    cudaFree(d_st); cudaFree(d_h); cudaFree(d_gate); cudaFree(d_beta); cudaFree(d_z);
++    cudaFree(d_gamma); cudaFree(d_y_ref); cudaFree(d_y_f); cudaFree(d_xq_ref); cudaFree(d_xq_f);
++}
++
++void test_qsa_gate_quant(int n_tok, bool write_fp32, cudaStream_t s) {
++    const int n_heads_per_tok = 16;
++    const int head_dim = 256;
++    const int n_head = n_tok * n_heads_per_tok;
++    const int row_dim = n_heads_per_tok * head_dim;
++    const size_t count = (size_t) n_head * head_dim;
++    const size_t xq_bytes = strata::kernels::native_q8_1_bytes(row_dim, n_tok);
++
++    std::mt19937 rng(9500u + (uint32_t) n_tok * 29u + (write_fp32 ? 1u : 0u));
++    std::normal_distribution<float> nd(0.0f, 1.5f);
++    std::vector<float> h_attn(count), h_qfull(count * 2u);
++    for (float& v : h_attn) v = nd(rng);
++    for (float& v : h_qfull) v = nd(rng);
++
++    float *d_attn = nullptr, *d_qfull = nullptr, *d_out_ref = nullptr, *d_out_f = nullptr;
++    uint8_t *d_xq_ref = nullptr, *d_xq_f = nullptr;
++    ck(cudaMalloc(&d_attn, count * sizeof(float)), "malloc qsa attn");
++    ck(cudaMalloc(&d_qfull, count * 2u * sizeof(float)), "malloc qsa qfull");
++    ck(cudaMalloc(&d_out_ref, count * sizeof(float)), "malloc qsa out_ref");
++    ck(cudaMalloc(&d_out_f, count * sizeof(float)), "malloc qsa out_f");
++    ck(cudaMalloc(&d_xq_ref, xq_bytes), "malloc qsa xq_ref");
++    ck(cudaMalloc(&d_xq_f, xq_bytes), "malloc qsa xq_f");
++
++    ck(cudaMemcpy(d_attn, h_attn.data(), count * sizeof(float), cudaMemcpyHostToDevice), "H2D qsa attn");
++    ck(cudaMemcpy(d_qfull, h_qfull.data(), count * 2u * sizeof(float), cudaMemcpyHostToDevice), "H2D qsa qfull");
++    ck(cudaMemsetAsync(d_xq_ref, 0x5a, xq_bytes, s), "fill qsa xr");
++    ck(cudaMemsetAsync(d_xq_f, 0xa5, xq_bytes, s), "fill qsa xf");
++
++    strata::kernels::native_qsa_gate_apply(d_attn, d_qfull, d_out_ref, n_head, head_dim, s);
++    strata::kernels::native_quantize_q8_1(d_out_ref, d_xq_ref, row_dim, n_tok, s);
++    strata::kernels::native_qsa_gate_apply_quantize_q8_1(
++        d_attn, d_qfull, write_fp32 ? d_out_f : nullptr, d_xq_f, n_head, head_dim, s);
++    ck(cudaStreamSynchronize(s), "sync qsa_gate_quant");
++
++    std::vector<uint8_t> xr(xq_bytes), xf(xq_bytes);
++    ck(cudaMemcpy(xr.data(), d_xq_ref, xq_bytes, cudaMemcpyDeviceToHost), "D2H qsa xr");
++    ck(cudaMemcpy(xf.data(), d_xq_f, xq_bytes, cudaMemcpyDeviceToHost), "D2H qsa xf");
++
++    size_t byte_diff = 0;
++    for (size_t i = 0; i < xq_bytes; ++i)
++        if (xr[i] != xf[i]) ++byte_diff;
++    size_t fp32_diff = 0;
++    if (write_fp32) {
++        std::vector<float> or_h(count), of_h(count);
++        ck(cudaMemcpy(or_h.data(), d_out_ref, count * sizeof(float), cudaMemcpyDeviceToHost), "D2H out_ref");
++        ck(cudaMemcpy(of_h.data(), d_out_f, count * sizeof(float), cudaMemcpyDeviceToHost), "D2H out_f");
++        for (size_t i = 0; i < count; ++i)
++            if (std::memcmp(&or_h[i], &of_h[i], sizeof(float)) != 0) ++fp32_diff;
++    }
++    std::printf("[PASS-CHECK] qsa_gate_apply_quantize_q8_1 T=%d write_fp32=%d: byte_diff=%zu/%zu fp32_diff=%zu\n",
++                n_tok, (int) write_fp32, byte_diff, xq_bytes, fp32_diff);
++    if (byte_diff != 0 || fp32_diff != 0) {
++        std::fprintf(stderr, "FAIL qsa_gate_apply_quantize_q8_1 T=%d: byte_diff=%zu fp32_diff=%zu\n",
++                     n_tok, byte_diff, fp32_diff);
++        std::exit(1);
++    }
++
++    cudaFree(d_attn); cudaFree(d_qfull); cudaFree(d_out_ref); cudaFree(d_out_f);
++    cudaFree(d_xq_ref); cudaFree(d_xq_f);
++}
++
++}  // namespace
++
++int main() {
++    cudaStream_t s = nullptr;
++    ck(cudaStreamCreate(&s), "stream create");
++
++    // 1. 30x GDN batch groups + q8_1 (strict bit_diff == 0)
++    test_gdn_groups_quant({1, 1, 1}, 0, true, s);
++    test_gdn_groups_quant({5, 5, 5}, 0, false, s);
++    test_gdn_groups_quant({6, 5, 5}, 0, false, s);
++    test_gdn_groups_quant({4, 4, 4, 4}, 0, false, s);
++    test_gdn_groups_quant({2, 3}, 4, false, s);
++
++    // 2. 30x GDN solo multi + q8_1 (strict bit_diff == 0)
++    for (int t : {1, 2, 4, 8}) test_gdn_solo_multi_quant(t, s);
++
++    // 3. 10x QSA gate_apply + q8_1 (strict bit_diff == 0, both nullptr & fp32 out)
++    for (int t : {1, 2, 4, 8, 12, 16}) {
++        test_qsa_gate_quant(t, false, s);
++        test_qsa_gate_quant(t, true, s);
++    }
++
++    cudaStreamDestroy(s);
++    std::printf("ALL ITER 9 PARITY TESTS PASSED\n");
++    return 0;
++}

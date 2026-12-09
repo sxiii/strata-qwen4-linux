@@ -1,0 +1,514 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RX 7900 XTX Recipe Contributors <recipe@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 06:18:30 +0100
+Subject: [PATCH 10/20] feat(spec): opt-in 3/48 edit-break Copy-Resume cursor (STRATA_COPY_RESUME=0/1)
+---
+ .../include/strata/spec/json_copy_drafter.hpp | 131 +++++++++++++++++-
+ engine/include/strata/spec/suffix_drafter.hpp |   2 +
+ engine/src/program/generate.cpp               | 117 ++++++++++++++--
+ engine/src/spec/suffix_drafter.cpp            |   3 +
+ 4 files changed, 240 insertions(+), 13 deletions(-)
+
+diff --git a/engine/include/strata/spec/json_copy_drafter.hpp b/engine/include/strata/spec/json_copy_drafter.hpp
+index 27d9570..43e7309 100644
+--- a/engine/include/strata/spec/json_copy_drafter.hpp
++++ b/engine/include/strata/spec/json_copy_drafter.hpp
+@@ -65,6 +65,14 @@ inline int defer_mtp_min_k() {
+     return v;
+ }
+ 
++inline bool copy_resume_enabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_COPY_RESUME");
++        return v != nullptr && v[0] != '0';
++    }();
++    return on;
++}
++
+ // Qwen4 (n_vocab == 248320) strictly disjoint 1-to-1 (raw_tid <-> json_escaped_tid) token pairs
+ // extracted directly from Qwen4 vocab.json (40 disjoint pairs) + multi-token newline expansion (271 '\n\n' -> [1639, 1639]).
+ struct JsonEscapePair {
+@@ -140,6 +148,7 @@ public:
+         raw_hist_.clear();
+         std::fill(table_.begin(), table_.end(), Slot{});
+         last_match_ = 0;
++        last_end_ = 0;
+         gen_start_ = 0;
+         esc_seen_recent_ = 0;
+     }
+@@ -197,6 +206,7 @@ public:
+     // or when `hint_draft0` is itself a JSON escape token.
+     int propose(int max_k, int32_t* out, bool* translated_any = nullptr, int32_t hint_draft0 = -1) {
+         last_match_ = 0;
++        last_end_ = 0;
+         if (translated_any) *translated_any = false;
+         if (!active_ || !in_json_escape_context()) return 0;
+         const size_t n = norm_hist_.size();
+@@ -218,6 +228,7 @@ public:
+         }
+         if (best_len < min_match_) return 0;
+         last_match_ = best_len;
++        last_end_ = best_end;
+         const bool allow_prompt_esc = active_esc_string() ||
+                                       (hint_draft0 >= 0 && esc_to_raw(hint_draft0) != hint_draft0);
+         int k = 0;
+@@ -237,6 +248,7 @@ public:
+     }
+ 
+     int last_match() const { return last_match_; }
++    size_t last_match_end() const { return last_end_; }
+ 
+     static int32_t esc_to_raw(int32_t tok) {
+         for (const auto& p : kQwen4JsonEscapePairs) {
+@@ -306,6 +318,7 @@ private:
+     std::vector<Slot> table_;
+     size_t mask_ = 0;
+     int last_match_ = 0;
++    size_t last_end_ = 0;
+     size_t gen_start_ = 0;
+     int esc_seen_recent_ = 0;
+ };
+@@ -346,7 +359,123 @@ private:
+ struct CopySpecStats {
+     int64_t jcopy_windows = 0, jcopy_drafts = 0, jcopy_ok = 0;
+     int64_t defer_mtp_rounds = 0, defer_mtp_used = 0;
+-    void reset() { jcopy_windows = jcopy_drafts = jcopy_ok = defer_mtp_rounds = defer_mtp_used = 0; }
++    int64_t copy_resume_windows = 0, copy_resume_drafts = 0, copy_resume_ok = 0;
++    void reset() {
++        jcopy_windows = jcopy_drafts = jcopy_ok = 0;
++        defer_mtp_rounds = defer_mtp_used = 0;
++        copy_resume_windows = copy_resume_drafts = copy_resume_ok = 0;
++    }
++};
++
++// Pure-policy 3/48 edit-break Copy-Resume cursor (Commit #6, STRATA_COPY_RESUME=0/1):
++// Tracks the last confirmed copy source position and scans [broke-4 .. min(broke+48, dst_limit-1)]
++// for a 3-token anchor match when a 1..48 token edit/rename/deletion/insertion breaks a copy streak
++// and standard lookup-chain finds nothing. Zero GPU cost, zero extra VRAM, bounds-safe.
++struct CopyCursor {
++    bool valid = false;
++    size_t src_pos = 0;
++    size_t dst_pos = 0;
++    static constexpr size_t kMaxGapTokens = 64;
++    static constexpr size_t kScanWindow = 48;
++    static constexpr int kAnchorLen = 3;
++
++    void reset() { valid = false; src_pos = 0; dst_pos = 0; }
++
++    void update(size_t src_end, size_t hist_len) {
++        if (hist_len == 0 || src_end >= hist_len) { valid = false; return; }
++        valid = true;
++        src_pos = src_end;
++        dst_pos = hist_len;
++    }
++
++    bool active(size_t cur_hist_len) const {
++        return valid && cur_hist_len >= dst_pos && (cur_hist_len - dst_pos) <= kMaxGapTokens;
++    }
++
++    int resume(const std::vector<int32_t>& hist,
++               const int32_t* tail, int nt,
++               int max_k, int out_capacity,
++               int32_t* out, int& out_match, size_t& out_match_end) const {
++        out_match = 0;
++        out_match_end = 0;
++        const int cap = std::min(max_k, out_capacity);
++        if (!valid || cap <= 0 || nt < kAnchorLen || hist.size() < 4) return 0;
++        if (!active(hist.size())) return 0;
++        const size_t broke = src_pos;
++        const size_t dst_limit = std::min(dst_pos, hist.size() - 1);
++        if (broke >= dst_limit) return 0;
++        const size_t lo = std::max<size_t>((size_t) (kAnchorLen - 1), broke > 4 ? broke - 4 : (size_t) (kAnchorLen - 1));
++        const size_t hi = std::min(dst_limit - 1, broke + kScanWindow);
++        const int32_t a0 = tail[nt - 3];
++        const int32_t a1 = tail[nt - 2];
++        const int32_t a2 = tail[nt - 1];
++        size_t best_q = 0;
++        int best_m = 0;
++        for (size_t q = lo; q <= hi; ++q) {
++            if (hist[q] == a2 && hist[q - 1] == a1 && hist[q - 2] == a0) {
++                int m = 3;
++                while (m < 8 && m < nt && q >= (size_t) m && hist[q - (size_t) m] == tail[nt - 1 - m]) ++m;
++                if (m > best_m) { best_m = m; best_q = q; }
++            }
++        }
++        if (best_m < kAnchorLen) return 0;
++        int k = 0;
++        for (size_t r = best_q + 1; r < hist.size() && k < cap; ++r) {
++            out[k++] = hist[r];
++        }
++        if (k > 0) {
++            out_match = best_m;
++            out_match_end = best_q;
++        }
++        return k;
++    }
++
++    // Main-lookup cursor resume: recovers WAYS=4 trigram evictions and 1..48-token edit breaks
++    // right at [broke-4 .. broke+48]. When MTP `draft0 >= 0` is available, a 2-token history anchor
++    // plus exact agreement `hist[q+1] == draft0` already forms a 3-token localized match.
++    int resume_main(const std::vector<int32_t>& hist, int32_t draft0,
++                    int max_k, int out_capacity,
++                    int32_t* out, int& out_match, size_t& out_match_end) const {
++        out_match = 0;
++        out_match_end = 0;
++        const int cap = std::min(max_k, out_capacity);
++        const size_t n = hist.size();
++        if (!valid || cap <= 0 || n < 4 || !active(n)) return 0;
++        const size_t cur = n - 1;
++        const size_t broke = src_pos;
++        const size_t dst_limit = std::min(dst_pos, cur);
++        if (broke >= dst_limit) return 0;
++        const size_t min_q = (draft0 >= 0) ? 1u : 2u;
++        const size_t lo = std::max<size_t>(min_q, broke > 4 ? broke - 4 : min_q);
++        const size_t hi = std::min(dst_limit - 1, broke + kScanWindow);
++        const int32_t t1 = hist[cur - 1];
++        const int32_t t2 = hist[cur];
++        size_t best_q = 0;
++        int best_m = 0;
++        for (size_t q = lo; q <= hi; ++q) {
++            if (q + 1 >= cur) break;
++            if (hist[q] != t2 || hist[q - 1] != t1) continue;
++            if (draft0 >= 0) {
++                if (hist[q + 1] != draft0) continue;
++            } else {
++                if (q < 2 || hist[q - 2] != hist[cur - 2]) continue;
++            }
++            int m = 2;
++            while (m < 8 && (size_t) m <= q && (size_t) m <= cur && hist[q - (size_t) m] == hist[cur - (size_t) m]) ++m;
++            if (draft0 >= 0 && m < 3) m = 3;   // 2 history tokens + confirmed draft0 == 3-token match
++            if (m > best_m) { best_m = m; best_q = q; }
++        }
++        if (best_m < 3) return 0;
++        int k = 0;
++        for (size_t r = best_q + 1; r <= cur && k < cap; ++r) {
++            out[k++] = hist[r];
++        }
++        if (k > 0) {
++            out_match = best_m;
++            out_match_end = best_q;
++        }
++        return k;
++    }
+ };
+ 
+ // Arbitrate between raw SuffixDrafter proposal (rbuf, rk, rm) and JsonCopyDrafter proposal
+diff --git a/engine/include/strata/spec/suffix_drafter.hpp b/engine/include/strata/spec/suffix_drafter.hpp
+index e84593b..0f9a74c 100644
+--- a/engine/include/strata/spec/suffix_drafter.hpp
++++ b/engine/include/strata/spec/suffix_drafter.hpp
+@@ -37,6 +37,7 @@ public:
+ 
+     /// Length of the match behind the last proposal (0 if none).
+     int last_match() const { return last_match_; }
++    size_t last_match_end() const { return last_end_; }
+     size_t size() const { return hist_.size(); }
+     const std::vector<int32_t>& history() const { return hist_; }
+ 
+@@ -54,6 +55,7 @@ private:
+     std::vector<Slot> table_;
+     size_t mask_ = 0;
+     int last_match_ = 0;
++    size_t last_end_ = 0;
+ };
+ 
+ }  // namespace strata::spec
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 8de5030..7860026 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -16975,6 +16975,7 @@ int main(int argc, char** argv) {
+         strata::spec::JsonCopyDrafter jcopy(std::max(3, o.suffix_draft), 32, (size_t) o.max_context + 4096, g.n_vocab);
+         strata::spec::LookConf lookconf;
+         strata::spec::CopySpecStats cstats;
++        strata::spec::CopyCursor copy_cursor;
+         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
+         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
+         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
+@@ -22395,6 +22396,7 @@ int main(int argc, char** argv) {
+             }
+             lookconf.reset();
+             cstats.reset();
++            copy_cursor.reset();
+             bool prev_mtp_deferred = false;
+             if (o.lookup_chain > 0) {
+                 extra_sources_reset();
+@@ -23404,6 +23406,8 @@ int main(int argc, char** argv) {
+                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
+                 bool from_sfx = false;
+                 bool from_jcopy = false;
++                bool from_cresume_sfx = false;
++                size_t sfx_src_end = 0;
+                 int sfx_pad = 0;      // a learning stretch's lookup window longer than the proposal: the filler rows (DraftPolicy::Pick::pad)
+                 int sfx_match = 0;
+                 bool dfr_lookup = false;
+@@ -23459,10 +23463,22 @@ int main(int argc, char** argv) {
+                             jm = jcopy.last_match();
+                         }
+                         bool cand_from_jcopy = false;
+-                        const int k = strata::spec::merge_copy_proposal(
++                        int k = strata::spec::merge_copy_proposal(
+                             rbuf.data(), rk, rm, jbuf.data(), jk, jm, jesc, jcopy.active_esc_string(),
+                             !probabilistic && draft_on, drafts[0], S_mtp - 1, S_look - 1, lookconf,
+                             (int) sbuf.size(), sbuf.data(), sfx_match, cand_from_jcopy);
++                        bool cand_from_cresume = false;
++                        size_t cresume_end = 0;
++                        if (strata::spec::copy_resume_enabled() &&
++                            (k == 0 || (!probabilistic && draft_on && sbuf[0] != drafts[0]))) {
++                            int crm = 0;
++                            const int cr_k = copy_cursor.resume_main(
++                                sfx.history(), (!probabilistic && draft_on) ? drafts[0] : -1,
++                                S_look - 1, (int) sbuf.size(), sbuf.data(), crm, cresume_end);
++                            if (cr_k > 0) {
++                                k = cr_k; sfx_match = crm; cand_from_jcopy = false; cand_from_cresume = true;
++                            }
++                        }
+                         if (df2_trace != nullptr) {
+                             tr_k = std::min(k, 16);
+                             tr_match = sfx_match;
+@@ -23476,7 +23492,8 @@ int main(int argc, char** argv) {
+                             const strata::spec::DraftPolicy::Pick pk = probabilistic
+                                 ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match, dc_learning ? S_look - 1 : 0);
+                             if (pk.lookup && !trace_nopick && pk.t - 1 <= (int) sbuf.size()) {
+-                                T = pk.t; from_sfx = true; from_jcopy = cand_from_jcopy;
++                                T = pk.t; from_sfx = true; from_jcopy = cand_from_jcopy; from_cresume_sfx = cand_from_cresume;
++                                sfx_src_end = cand_from_cresume ? cresume_end : (cand_from_jcopy ? jcopy.last_match_end() : sfx.last_match_end());
+                                 if (pk.pad > 0) {
+                                     sfx_pad = pk.pad;
+                                     for (int i = k; i < k + pk.pad; ++i) sbuf[(size_t) i] = sbuf[(size_t) k - 1];
+@@ -23506,6 +23523,7 @@ int main(int argc, char** argv) {
+                 if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped)
+                     sfx.propose(S_look - 1, sbuf.data());
+                     T = dfr_T; from_sfx = true; sfx_match = dfr_match;
++                    sfx_src_end = sfx.last_match_end();
+                     if (o.lookup_max_t > 0) {
+                         const int t = graph_fits(T);
+                         if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+@@ -23521,22 +23539,40 @@ int main(int argc, char** argv) {
+                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
+                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
+                 int chain_n = 0, cm = 0;
++                bool from_copy_resume = false;
++                size_t chain_src_end = 0;
+                 if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
+                     int csrc = -1;
+                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
++                    const int chain_cap = std::min(o.lookup_chain, S_look - T);
+                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
+-                                                                 std::min(o.lookup_chain, S_look - T), o.lookup_chain_min,
++                                                                 chain_cap, o.lookup_chain_min,
+                                                                  cbuf.data(), &cm, &csrc);
++                    if (chain_n > 0) chain_src_end = sfx.last_match_end();
++                    if (strata::spec::copy_resume_enabled() && chain_cap > 0 && (chain_n == 0 || cm <= 3)) {
++                        int32_t crbuf[64];
++                        int crm = 0;
++                        size_t cr_end = 0;
++                        const int cr_cap = std::min<int>(chain_cap, (int) std::min<size_t>(cbuf.size(), 64));
++                        const int cr_n = copy_cursor.resume(sfx.history(), ctail.data(), nt, cr_cap, cr_cap,
++                                                            crbuf, crm, cr_end);
++                        if (cr_n > 0 && (chain_n == 0 || crm >= cm)) {
++                            std::copy(crbuf, crbuf + cr_n, cbuf.data());
++                            chain_n = cr_n; cm = crm; chain_src_end = cr_end; from_copy_resume = true;
++                        }
++                    }
+                     // the policy keeps the chained tokens that pay at this machine's measured window costs
+                     if (chain_n > 0 && !chain_fixed) {
+                         double p_mtp = 1.0;
+                         for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
+                         chain_n = policy.chain(T, p_mtp, chain_n, cm);
++                        if (chain_n == 0) from_copy_resume = false;
+                     }
+                     if (chain_n > 0 && o.lookup_max_t > 0) {
+                         const int t = graph_fits(T + chain_n);
+                         if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                         chain_n = std::max(0, t - T);
++                        if (chain_n == 0) from_copy_resume = false;
+                     }
+                 }
+                 // a learning stretch times the window sizes the round's own rule does not reach: the MTP / drafter window of a round with no lookup and no
+@@ -23803,9 +23839,18 @@ int main(int argc, char** argv) {
+                 if (from_sfx) {
+                     ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a;
+                     if (from_jcopy) { ++cstats.jcopy_windows; cstats.jcopy_drafts += T - 1; cstats.jcopy_ok += a; }
++                    if (from_cresume_sfx) { ++cstats.copy_resume_windows; cstats.copy_resume_drafts += T - 1; cstats.copy_resume_ok += a; }
+                     if (sfx_pad == 0) lookconf.observe(T - 1, a);
++                    if (a > 0 && sfx_src_end > 0) copy_cursor.update(sfx_src_end + (size_t) a, sfx.size());
++                }
++                if (chain_n > 0) {
++                    const int ch_acc = std::max(0, a - (T_mtp - 1));
++                    ++chain_windows; chain_drafts += chain_n; chain_ok += ch_acc;
++                    if (from_copy_resume) {
++                        ++cstats.copy_resume_windows; cstats.copy_resume_drafts += chain_n; cstats.copy_resume_ok += ch_acc;
++                    }
++                    if (ch_acc > 0 && chain_src_end > 0) copy_cursor.update(chain_src_end + (size_t) ch_acc, sfx.size());
+                 }
+-                if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
+                 if (!from_sfx && !first_window)
+                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
+                 if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
+@@ -24712,8 +24757,10 @@ int main(int argc, char** argv) {
+                              (long long) cstats.jcopy_windows, (long long) cstats.jcopy_ok, (long long) cstats.jcopy_drafts,
+                              (long long) cstats.defer_mtp_used, (long long) cstats.defer_mtp_rounds, lookconf.ewma());
+             if (o.lookup_chain > 0)
+-                std::fprintf(stderr, "strata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
+-                             (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);
++                std::fprintf(stderr, "strata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted"
++                                     " (copy-resume %lld win %lld/%lld)\n",
++                             (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts,
++                             (long long) cstats.copy_resume_windows, (long long) cstats.copy_resume_ok, (long long) cstats.copy_resume_drafts);
+             if (std::getenv("STRATA_SPEC_DEPTH") != nullptr)
+                 std::fprintf(stderr, "strata serve: spec depth: accepted/tested %lld/%lld %lld/%lld %lld/%lld %lld/%lld %lld/%lld\n",
+                              (long long) dp_ok[0], (long long) dp_tested[0], (long long) dp_ok[1], (long long) dp_tested[1],
+@@ -25679,6 +25726,7 @@ int main(int argc, char** argv) {
+         strata::spec::JsonCopyDrafter jcopy(std::max(3, o.suffix_draft), 32, (size_t) o.max_context + 4096, g.n_vocab);
+         strata::spec::LookConf lookconf;
+         strata::spec::CopySpecStats cstats;
++        strata::spec::CopyCursor copy_cursor;
+         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
+         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
+         strata::spec::DraftPolicy::ChainState chain_st;
+@@ -25831,6 +25879,8 @@ int main(int argc, char** argv) {
+             policy.set_context(p);
+             bool from_sfx = false;
+             bool from_jcopy = false;
++            bool from_cresume_sfx = false;
++            size_t sfx_src_end = 0;
+             int sfx_match = 0;
+             if (gated_proposal) {
+                 source_policy.apply_costs(p);   // held round times whose draws are all committed now
+@@ -25869,22 +25919,38 @@ int main(int argc, char** argv) {
+                     jm = jcopy.last_match();
+                 }
+                 bool cand_from_jcopy = false;
+-                const int k = strata::spec::merge_copy_proposal(
++                int k = strata::spec::merge_copy_proposal(
+                     rbuf.data(), rk, rm, jbuf.data(), jk, jm, jesc, jcopy.active_esc_string(),
+                     !probabilistic && draft_on, drafts[0], S_mtp - 1, o.spec - 1, lookconf,
+                     (int) sbuf.size(), sbuf.data(), sfx_match, cand_from_jcopy);
++                bool cand_from_cresume = false;
++                size_t cresume_end = 0;
++                if (strata::spec::copy_resume_enabled() &&
++                    (k == 0 || (!probabilistic && draft_on && sbuf[0] != drafts[0]))) {
++                    int crm = 0;
++                    const int cr_k = copy_cursor.resume_main(
++                        sfx.history(), (!probabilistic && draft_on) ? drafts[0] : -1,
++                        o.spec - 1, (int) sbuf.size(), sbuf.data(), crm, cresume_end);
++                    if (cr_k > 0) {
++                        k = cr_k; sfx_match = crm; cand_from_jcopy = false; cand_from_cresume = true;
++                    }
++                }
+                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
+                 // lookup is taken without asking whether the MTP's first guess agrees
+                 if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+                     const strata::spec::DraftPolicy::Pick pk = probabilistic
+                         ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match);
+-                    if (pk.lookup) { T = pk.t; from_sfx = true; from_jcopy = cand_from_jcopy; }
++                    if (pk.lookup) {
++                        T = pk.t; from_sfx = true; from_jcopy = cand_from_jcopy; from_cresume_sfx = cand_from_cresume;
++                        sfx_src_end = cand_from_cresume ? cresume_end : (cand_from_jcopy ? jcopy.last_match_end() : sfx.last_match_end());
++                    }
+                 }
+             }
+             }
+             if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped)
+                 sfx.propose(o.spec - 1, sbuf.data());
+                 T = dfr_T; from_sfx = true; sfx_match = dfr_match;
++                sfx_src_end = sfx.last_match_end();
+             }
+             if (prev_mtp_deferred) {
+                 if (from_sfx) ++cstats.defer_mtp_used;
+@@ -25898,16 +25964,33 @@ int main(int argc, char** argv) {
+             T = std::min(T, room);
+             // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
+             int chain_n = 0, cm = 0;
++            bool from_copy_resume = false;
++            size_t chain_src_end = 0;
+             if (o.lookup_chain > 0 && draft_on && !first_window && !from_sfx && T < room) {
+                 int csrc = -1;
+                 const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
++                const int chain_cap = std::min(o.lookup_chain, room - T);
+                 chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
+-                                                             std::min(o.lookup_chain, room - T), o.lookup_chain_min,
++                                                             chain_cap, o.lookup_chain_min,
+                                                              cbuf.data(), &cm, &csrc);
++                if (chain_n > 0) chain_src_end = sfx.last_match_end();
++                if (strata::spec::copy_resume_enabled() && chain_cap > 0 && (chain_n == 0 || cm <= 3)) {
++                    int32_t crbuf[64];
++                    int crm = 0;
++                    size_t cr_end = 0;
++                    const int cr_cap = std::min<int>(chain_cap, (int) std::min<size_t>(cbuf.size(), 64));
++                    const int cr_n = copy_cursor.resume(sfx.history(), ctail.data(), nt, cr_cap, cr_cap,
++                                                        crbuf, crm, cr_end);
++                    if (cr_n > 0 && (chain_n == 0 || crm >= cm)) {
++                        std::copy(crbuf, crbuf + cr_n, cbuf.data());
++                        chain_n = cr_n; cm = crm; chain_src_end = cr_end; from_copy_resume = true;
++                    }
++                }
+                 if (chain_n > 0 && std::getenv("STRATA_LOOKUP_CHAIN_FIXED") == nullptr) {
+                     double p_mtp = 1.0;
+                     for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
+                     chain_n = policy.chain(T, p_mtp, chain_n, cm);
++                    if (chain_n == 0) from_copy_resume = false;
+                 }
+             }
+             const int T_mtp = T;
+@@ -26037,9 +26120,18 @@ int main(int argc, char** argv) {
+             if (from_sfx) {
+                 ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a;
+                 if (from_jcopy) { ++cstats.jcopy_windows; cstats.jcopy_drafts += T - 1; cstats.jcopy_ok += a; }
++                if (from_cresume_sfx) { ++cstats.copy_resume_windows; cstats.copy_resume_drafts += T - 1; cstats.copy_resume_ok += a; }
+                 lookconf.observe(T - 1, a);
++                if (a > 0 && sfx_src_end > 0) copy_cursor.update(sfx_src_end + (size_t) a, sfx.size());
++            }
++            if (chain_n > 0) {
++                const int ch_acc = std::max(0, a - (T_mtp - 1));
++                ++chain_windows; chain_drafts += chain_n; chain_ok += ch_acc;
++                if (from_copy_resume) {
++                    ++cstats.copy_resume_windows; cstats.copy_resume_drafts += chain_n; cstats.copy_resume_ok += ch_acc;
++                }
++                if (ch_acc > 0 && chain_src_end > 0) copy_cursor.update(chain_src_end + (size_t) ch_acc, sfx.size());
+             }
+-            if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
+             bool eos = false;
+             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
+                 produced.push_back(outv[(size_t) i]);
+@@ -26141,8 +26233,9 @@ int main(int argc, char** argv) {
+                         (long long) cstats.jcopy_windows, (long long) cstats.jcopy_ok, (long long) cstats.jcopy_drafts,
+                         (long long) cstats.defer_mtp_used, (long long) cstats.defer_mtp_rounds, lookconf.ewma());
+         if (o.lookup_chain > 0)
+-            std::printf("%-24s %lld windows, chained drafts accepted %lld of %lld\n", "lookup chain",
+-                        (long long) chain_windows, (long long) chain_ok, (long long) chain_drafts);
++            std::printf("%-24s %lld windows, chained drafts accepted %lld of %lld (copy-resume %lld win %lld/%lld)\n",
++                        "lookup chain", (long long) chain_windows, (long long) chain_ok, (long long) chain_drafts,
++                        (long long) cstats.copy_resume_windows, (long long) cstats.copy_resume_ok, (long long) cstats.copy_resume_drafts);
+         if (spec_cost) std::printf("%-24s %s\n", "spec cost table", policy.cost_table_text().c_str());
+         if (!t_cycle.empty()) {
+             std::printf("%-24s", "window cost (ms/round)");
+diff --git a/engine/src/spec/suffix_drafter.cpp b/engine/src/spec/suffix_drafter.cpp
+index 86c7da1..60f194d 100644
+--- a/engine/src/spec/suffix_drafter.cpp
++++ b/engine/src/spec/suffix_drafter.cpp
+@@ -28,6 +28,7 @@ void SuffixDrafter::reset() {
+     hist_.clear();
+     std::fill(table_.begin(), table_.end(), Slot{});
+     last_match_ = 0;
++    last_end_ = 0;
+ }
+ 
+ uint64_t SuffixDrafter::key_at(size_t end) const {
+@@ -63,6 +64,7 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
+ 
+ int SuffixDrafter::propose(int max_k, int32_t* out) {
+     last_match_ = 0;
++    last_end_ = 0;
+     const size_t n = hist_.size();
+     if (n < 4 || max_k <= 0) return 0;
+     const size_t cur = n - 1;
+@@ -79,6 +81,7 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
+     }
+     if (best_len < min_match_) return 0;
+     last_match_ = best_len;
++    last_end_ = best_end;
+     int k = 0;
+     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
+     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
